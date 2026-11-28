@@ -250,3 +250,15 @@
 .pv-bar { position: absolute; left: 12px; right: 12px; bottom: calc(14px + var(--safe-b)); height: 4px; border-radius: 4px; background: rgba(255,255,255,.25); overflow: hidden; z-index: 2; }
 .pv-bar i { display: block; height: 100%; width: 0; background: #fff; }
 .st-bar #stPreview { margin-right: 4px; }
+
+/* ---------------- Edición pro: guía de apoyo, marcas, claves, golpes ---------------- */
+.st-guide { position: absolute; top: 0; bottom: 0; width: 0; border-left: 2px dashed #ffd60a; z-index: 9; pointer-events: none; }
+.st-mark { position: absolute; bottom: 0; width: 2px; height: 10px; margin-left: -1px; background: var(--red); pointer-events: none; }
+.st-kf { position: absolute; top: 2px; width: 8px; height: 8px; margin-left: -4px; background: #ffd60a; transform: rotate(45deg); z-index: 2; pointer-events: none; box-shadow: 0 0 0 1px #000; }
+.tap-btn {
+  width: 100%; min-height: 110px; border: 0; border-radius: 18px; margin: 8px 0; background: var(--red); color: #fff;
+  font-size: 20px; font-weight: 900; letter-spacing: .04em; cursor: pointer; touch-action: manipulation;
+}
+.tap-btn:disabled { opacity: .45; }
+.tap-btn.hit { animation: tapHit .18s ease; }
+@keyframes tapHit { 0% { transform: scale(.96); background: #fff; color: #000; } 100% { transform: scale(1); } }

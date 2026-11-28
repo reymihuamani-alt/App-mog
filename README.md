@@ -19,6 +19,17 @@ Pestaña **Reels**: editor tipo CapCut para crear videos para TikTok, Instagram 
   ajusta las fotos para que cambien al compás.
 - **Movimiento libre:** toca un bloque y arrástralo (clips se reordenan; textos y audios cambian de momento); las asas
   blancas recortan o alargan; los bordes se imantan al cabezal, a los cortes y a los golpes del ritmo.
+- **✂♪ Cortar al ritmo:** corta tus videos y fotos cada 1, 2 o 4 golpes de la canción (con intro lenta opcional),
+  tomando momentos repartidos de cada video; o 🥁 marca tú los golpes tocando la pantalla.
+- **✨ Estilos de edit:** Edit B/N, Edit cálido (blanco quemado + velocity), Collage y Limpio, con un toque.
+- **⚡ Al ritmo:** flash, zoom de golpe y temblor en cada golpe; abrir desde negro y cerrar a negro.
+- **✺ Efectos por clip:** resplandor, grano, viñeta, temblor y rampas de velocidad (velocity, acelerar, frenar).
+- **▯ A vertical:** adapta videos horizontales (encajar con fondo difuminado/negro/blanco, llenar izquierda/centro/derecha,
+  zoom intermedio, zoom y desplazamiento libres) y ◆ Animar con fotogramas clave para seguir a la persona.
+- **◆ Fotogramas clave** en clips (zoom/posición) y capas (posición, tamaño, giro, opacidad).
+- **Filtros rápidos** (modos de fusión) para que la exportación no se entrecorte; pantalla encendida al exportar;
+  aviso y 720p automático para videos de baja resolución; recorte al importar videos largos.
+- **Límite de apoyo:** al acercar un bloque al inicio/fin de otro se apoya con una guía amarilla, sin bloquear.
 - **Bloques libres:** se arrastran directo (sin seleccionarlos antes), los clips pueden dejar espacios en negro,
   un clip se baja a capa arrastrándolo hacia abajo (y una capa sube a la pista principal); el imán 🧲 es opcional.
   La regla de tiempo de arriba sirve para desplazarse por el video.

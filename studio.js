@@ -27,6 +27,7 @@
     ["drama", "Drama", "contrast(1.35) saturate(.8) brightness(.92)"],
     ["vivo", "Vivo", "saturate(1.6) contrast(1.08)"],
     ["suave", "Suave", "brightness(1.08) contrast(.9) saturate(.9)"],
+    ["quemado", "Quemado", ""],
   ];
   const FILTER_CSS = Object.fromEntries(FILTERS.map(([k, , css]) => [k, css]));
   const MOTIONS = [["none", "Ninguno"], ["in", "Zoom in"], ["out", "Zoom out"], ["left", "Paneo ←"], ["right", "Paneo →"]];
@@ -130,7 +131,9 @@
     st.out.ratio.value = 20;
     st.out.attack.value = 0.003;
     st.out.release.value = 0.2;
-    st.master.connect(st.out);
+    st.fadeG = st.actx.createGain(); // fundido general de audio (abrir/cerrar)
+    st.master.connect(st.fadeG);
+    st.fadeG.connect(st.out);
     st.out.connect(st.actx.destination);
   }
 
@@ -159,7 +162,7 @@
         if (rec) entry = { buf: await decodeAudioRecord(rec, st.actx), name: rec.name };
       } else {
         const m = await DB.get("media", a.ref);
-        if (m) entry = { buf: await st.actx.decodeAudioData(await m.blob.arrayBuffer()), name: "Audio de " + (m.name || "video").replace(/\.[^.]+$/, "") };
+        if (m) entry = { buf: await st.actx.decodeAudioData(await m.blob.arrayBuffer()), name: "Audio de video" };
       }
     } catch (e) { console.warn(e); }
     if (entry) entry.peaks = computePeaks(entry.buf);
@@ -449,8 +452,11 @@
         if (!v.paused) v.pause();
         if (!v.seeking && Math.abs(v.currentTime - c.trimStart) > 0.05) v.currentTime = c.trimStart;
       } else if (i === ai) {
-        const target = c.trimStart + (t - o.start) * c.speed;
-        v.playbackRate = c.speed;
+        const lt = t - o.start;
+        const target = clipSourceTime(c, lt, o.d);
+        // con rampa la velocidad cambia dentro del clip
+        const rate = clamp(c.speed * rampOf(c)[1](clamp(lt / o.d, 0, 1)), 0.0625, 16);
+        if (Math.abs(v.playbackRate - rate) > 0.01) v.playbackRate = rate;
         if (e.gain) e.gain.gain.value = c.muted ? 0 : c.volume;
         if (st.playing) {
           if (v.paused) {
@@ -508,6 +514,138 @@
     return { img, sx: cr.x * FW, sy: cr.y * FH, sw: Math.max(1, cr.w * FW), sh: Math.max(1, cr.h * FH), FW, FH };
   }
 
+  /* ---------------- Motor de dibujo rápido: filtros, efectos, encuadre y fotogramas clave ---------------- */
+
+  // Capa de trabajo: el clip se dibuja aquí, se le aplican filtros/efectos y luego se pega en el cuadro.
+  const layer = document.createElement("canvas");
+  const lg = layer.getContext("2d");
+  const glowC = document.createElement("canvas");
+  const glowG = glowC.getContext("2d");
+  let grainPat = null;
+  const vigC = document.createElement("canvas");
+  let vigKey = "";
+
+  // Filtros con modos de fusión (los procesa la tarjeta gráfica; antes ctx.filter bajaba la exportación a ~8 cuadros/s)
+  function applyFilter(g, _W, _H, f) {
+    // se trabaja en píxeles reales de la capa (puede ser más chica que el cuadro final)
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    const W = g.canvas.width, H = g.canvas.height;
+    const fill = (mode, color, alpha = 1) => { g.globalCompositeOperation = mode; g.globalAlpha = alpha; g.fillStyle = color; g.fillRect(0, 0, W, H); };
+    const self = (mode, alpha) => { g.globalCompositeOperation = mode; g.globalAlpha = alpha; g.drawImage(g.canvas, 0, 0); };
+    switch (f) {
+      case "bn": fill("saturation", "#808080"); self("overlay", 0.25); break;
+      case "noir": fill("saturation", "#808080"); self("overlay", 0.8); fill("multiply", "#cfcfcf"); break;
+      case "vintage": fill("color", "#a87a4b", 0.5); fill("multiply", "#f2e4cc"); break;
+      case "calido": fill("soft-light", "#ff9a3c", 0.5); break;
+      case "frio": fill("soft-light", "#3c8cff", 0.5); break;
+      case "drama": self("overlay", 0.6); fill("saturation", "#808080", 0.3); fill("multiply", "#c8c8c8"); break;
+      case "vivo": self("overlay", 0.4); break;
+      case "suave": fill("screen", "#262626"); fill("saturation", "#808080", 0.15); break;
+      case "quemado": self("screen", 0.75); fill("soft-light", "#ffc070", 0.5); break;
+    }
+    g.globalCompositeOperation = "source-over";
+    g.globalAlpha = 1;
+  }
+
+  function grainPattern(g) {
+    if (!grainPat) {
+      const n = document.createElement("canvas");
+      n.width = n.height = 128;
+      const ng = n.getContext("2d");
+      const d = ng.createImageData(128, 128);
+      for (let i = 0; i < d.data.length; i += 4) { const v = Math.random() * 255; d.data[i] = d.data[i + 1] = d.data[i + 2] = v; d.data[i + 3] = 255; }
+      ng.putImageData(d, 0, 0);
+      grainPat = n;
+    }
+    return g.createPattern(grainPat, "repeat");
+  }
+
+  // Efectos por clip sobre la capa: resplandor, grano y viñeta
+  function applyEffects(g, _W, _H, c) {
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    const W = g.canvas.width, H = g.canvas.height;
+    if (c.glow > 0) {
+      const gw = Math.max(8, Math.round(W / 8)), gh = Math.max(8, Math.round(H / 8));
+      if (glowC.width !== gw || glowC.height !== gh) { glowC.width = gw; glowC.height = gh; }
+      glowG.drawImage(g.canvas, 0, 0, gw, gh);
+      g.globalCompositeOperation = "screen";
+      g.globalAlpha = Math.min(1, c.glow * 0.9);
+      g.drawImage(glowC, 0, 0, W, H);
+    }
+    if (c.grain > 0) {
+      g.globalCompositeOperation = "overlay";
+      g.globalAlpha = c.grain * 0.45;
+      g.save();
+      g.translate(-Math.random() * 128, -Math.random() * 128);
+      g.fillStyle = grainPattern(g);
+      g.fillRect(0, 0, W + 128, H + 128);
+      g.restore();
+    }
+    g.globalCompositeOperation = "source-over";
+    if (c.vignette > 0) {
+      // la viñeta se dibuja una vez y se reutiliza (el degradado es costoso)
+      const v = Math.min(0.95, c.vignette).toFixed(2);
+      const key = `${W}x${H}|${v}`;
+      if (vigKey !== key) {
+        vigC.width = W; vigC.height = H;
+        const vg = vigC.getContext("2d");
+        const rg = vg.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.35, W / 2, H / 2, Math.hypot(W, H) / 2);
+        rg.addColorStop(0, "rgba(0,0,0,0)");
+        rg.addColorStop(1, `rgba(0,0,0,${v})`);
+        vg.fillStyle = rg;
+        vg.fillRect(0, 0, W, H);
+        vigKey = key;
+      }
+      g.globalAlpha = 1;
+      g.drawImage(vigC, 0, 0);
+    }
+    g.globalAlpha = 1;
+  }
+
+  // Rampas de velocidad: F(p) = avance del video según el avance del clip; dF = su derivada (velocidad relativa)
+  const RAMPS = {
+    none: [(p) => p, () => 1],
+    velocity: [(p) => p + 0.15 * Math.sin(2 * Math.PI * p), (p) => 1 + 0.3 * Math.PI * Math.cos(2 * Math.PI * p)],
+    slowfast: [(p) => 0.35 * p + 0.65 * p * p, (p) => 0.35 + 1.3 * p],
+    fastslow: [(p) => 1.65 * p - 0.65 * p * p, (p) => 1.65 - 1.3 * p],
+  };
+  const RAMP_LIST = [["none", "Constante"], ["velocity", "Velocity (rápido-lento-rápido)"], ["slowfast", "Acelerar"], ["fastslow", "Frenar"]];
+  const rampOf = (c) => RAMPS[c.ramp] || RAMPS.none;
+  function clipSourceTime(c, lt, d) {
+    const span = c.trimEnd - c.trimStart;
+    return c.trimStart + span * rampOf(c)[0](clamp(lt / Math.max(0.001, d), 0, 1));
+  }
+
+  // Fotogramas clave: interpolación suave entre claves {t, ...valores}
+  function keyAt(keys, lt, names, base) {
+    if (!keys?.length) return base;
+    const k = [...keys].sort((a, b) => a.t - b.t);
+    if (lt <= k[0].t) return { ...base, ...pickKeys(k[0], names) };
+    if (lt >= k[k.length - 1].t) return { ...base, ...pickKeys(k[k.length - 1], names) };
+    let i = 0;
+    while (k[i + 1].t < lt) i++;
+    const a = k[i], b = k[i + 1];
+    const u = easeInOut((lt - a.t) / Math.max(0.001, b.t - a.t));
+    const out = { ...base };
+    for (const n of names) out[n] = (a[n] ?? base[n]) + ((b[n] ?? base[n]) - (a[n] ?? base[n])) * u;
+    return out;
+  }
+  const pickKeys = (o, names) => Object.fromEntries(names.filter((n) => o[n] != null).map((n) => [n, o[n]]));
+  const CLIP_KEYS = ["z", "x", "y"];
+  const clipFrame = (c, lt) => keyAt(c.keys, lt, CLIP_KEYS, { z: c.zoom ?? 1, x: c.panX ?? 0, y: c.panY ?? 0 });
+  const OV_KEYS = ["x", "y", "scale", "rot", "opacity"];
+  const ovFrame = (o, lt) => (st.liveOv === o.id || !o.keys?.length ? o : { ...o, ...keyAt(o.keys, lt, OV_KEYS, o) });
+
+  function upsertKey(keys, t, vals) {
+    t = +Math.max(0, t).toFixed(3);
+    const k = keys.find((x) => Math.abs(x.t - t) < 0.06);
+    if (k) Object.assign(k, vals); else keys.push({ t, ...vals });
+    keys.sort((a, b) => a.t - b.t);
+  }
+
+  // Efectos al ritmo (se calculan una vez por cuadro en drawFrame)
+  let frameFx = { scale: 1, sx: 0, sy: 0 };
+
   function drawClip(g, o, lt, W, H, fx = {}) {
     const e = st.els.get(o.c.id);
     if (!e) return;
@@ -521,30 +659,82 @@
     else if (c.motion === "out") z = 1.12 - 0.12 * p;
     else if (c.motion === "left") { z = 1.14; px = (0.5 - p) * 0.1; }
     else if (c.motion === "right") { z = 1.14; px = (p - 0.5) * 0.1; }
-    z *= fx.scale || 1;
-
+    const kf = clipFrame(c, lt);
+    z *= (fx.scale || 1) * kf.z * frameFx.scale;
+    // temblor del clip
+    let shx = frameFx.sx * W, shy = frameFx.sy * H;
+    if (c.shake > 0 && (st.playing || st.exp)) {
+      shx += Math.sin(lt * 53) * Math.cos(lt * 31) * c.shake * W * 0.025;
+      shy += Math.sin(lt * 47 + 1) * Math.cos(lt * 29) * c.shake * H * 0.015;
+    }
+    const useLayer = (c.filter && c.filter !== "none") || c.glow > 0 || c.grain > 0 || c.vignette > 0;
+    let t = g;
+    if (useLayer) {
+      // la capa usa la resolución real del video (no tiene sentido procesar más píxeles de los que trae)
+      const q = clamp((Math.min(sw, sh) / Math.min(W, H)) * 1.15, 0.5, 1);
+      const LW = Math.round(W * q), LH = Math.round(H * q);
+      if (layer.width !== LW || layer.height !== LH) { layer.width = LW; layer.height = LH; }
+      t = lg;
+      t.setTransform(q, 0, 0, q, 0, 0);
+      t.globalAlpha = 1;
+      t.globalCompositeOperation = "source-over";
+      t.fillStyle = "#000";
+      t.fillRect(0, 0, W, H);
+    } else {
+      g.save();
+      g.globalAlpha = fx.alpha ?? 1;
+      if (fx.dx) g.translate(fx.dx, 0);
+      if (fx.rot) { g.translate(W / 2, H / 2); g.rotate(fx.rot); g.translate(-W / 2, -H / 2); }
+      if (fx.blur) g.filter = `blur(${fx.blur.toFixed(1)}px)`;
+    }
+    if (c.fit === "contain") {
+      const bg = c.bg || "blur";
+      if (bg === "blur") {
+        // fondo: la misma imagen en miniatura ampliada (se ve difuminada) y oscurecida
+        const k = Math.max(tiny.width / sw, tiny.height / sh);
+        const cw = tiny.width / k, ch = tiny.height / k;
+        tctx.drawImage(img, sx + (sw - cw) / 2, sy + (sh - ch) / 2, cw, ch, 0, 0, tiny.width, tiny.height);
+        t.drawImage(tiny, 0, 0, W, H);
+        t.fillStyle = "rgba(0,0,0,.42)";
+        t.fillRect(0, 0, W, H);
+      } else {
+        t.fillStyle = bg === "white" ? "#f4f4f4" : "#000";
+        t.fillRect(0, 0, W, H);
+      }
+    }
+    const k = (c.fit === "contain" ? Math.min(W / sw, H / sh) : Math.max(W / sw, H / sh)) * z;
+    const dw = sw * k, dh = sh * k;
+    // desplazamiento libre (encuadre horizontal→vertical): -1..1 recorre el sobrante de la imagen
+    const ox = (kf.x * Math.abs(dw - W)) / 2 + px * W + shx;
+    const oy = (kf.y * Math.abs(dh - H)) / 2 + shy;
+    t.drawImage(img, sx, sy, sw, sh, (W - dw) / 2 + ox, (H - dh) / 2 + oy, dw, dh);
+    if (!useLayer) { g.restore(); return; }
+    applyFilter(lg, W, H, c.filter);
+    applyEffects(lg, W, H, c);
     g.save();
     g.globalAlpha = fx.alpha ?? 1;
     if (fx.dx) g.translate(fx.dx, 0);
     if (fx.rot) { g.translate(W / 2, H / 2); g.rotate(fx.rot); g.translate(-W / 2, -H / 2); }
-    const filter = [FILTER_CSS[c.filter] || "", fx.blur ? `blur(${fx.blur.toFixed(1)}px)` : ""].join(" ").trim();
-
-    if (c.fit === "contain") {
-      // fondo: la misma imagen en miniatura ampliada (se ve difuminada) y oscurecida
-      const k = Math.max(tiny.width / sw, tiny.height / sh);
-      const cw = tiny.width / k, ch = tiny.height / k;
-      tctx.drawImage(img, sx + (sw - cw) / 2, sy + (sh - ch) / 2, cw, ch, 0, 0, tiny.width, tiny.height);
-      g.filter = filter || "none";
-      g.drawImage(tiny, 0, 0, W, H);
-      g.filter = "none";
-      g.fillStyle = "rgba(0,0,0,.42)";
-      g.fillRect(0, 0, W, H);
-    }
-    const k = (c.fit === "contain" ? Math.min(W / sw, H / sh) : Math.max(W / sw, H / sh)) * z;
-    const dw = sw * k, dh = sh * k;
-    g.filter = filter || "none";
-    g.drawImage(img, sx, sy, sw, sh, (W - dw) / 2 + px * W, (H - dh) / 2, dw, dh);
+    if (fx.blur) g.filter = `blur(${fx.blur.toFixed(1)}px)`;
+    g.drawImage(layer, 0, 0, W, H);
     g.restore();
+  }
+
+  /* --- Golpes del ritmo: de las marcas tocadas o del ritmo detectado en la primera pista con música --- */
+  function beatTimes() {
+    if (st.p.marks?.length) return st.p.marks;
+    for (const a of st.p.audios) {
+      const e = bufOf(a);
+      if (!e) continue;
+      const b = detectBeats(e);
+      return b.times.filter((x) => x >= a.offset && x <= a.offset + a.dur).map((x) => a.start + x - a.offset);
+    }
+    return [];
+  }
+  function lastBeatBefore(times, t) {
+    let lo = 0, hi = times.length - 1, ans = -1;
+    while (lo <= hi) { const m = (lo + hi) >> 1; if (times[m] <= t) { ans = m; lo = m + 1; } else hi = m - 1; }
+    return ans;
   }
 
   function drawText(g, tx, lt, W, H, ui = false) {
@@ -869,7 +1059,8 @@
     return ck;
   }
 
-  function drawOverlay(g, o, lt, W, H, ui) {
+  function drawOverlay(g, o0, lt, W, H, ui) {
+    const o = ovFrame(o0, lt);
     const dur = ovEnd(o) - o.start;
     const live = st.playing || !!st.exp;
     const a = clamp(lt / 0.35, 0, 1);
@@ -978,7 +1169,7 @@
       g.strokeRect(-w / 2 - W * 0.01, -h / 2 - W * 0.01, w + W * 0.02, h + W * 0.02);
     }
     g.restore();
-    if (ui) st.hits.push({ o, x: o.x * W, y: o.y * H, w: w * o.scale, h: h * o.scale, rot: (o.rot * Math.PI) / 180 });
+    if (ui) st.hits.push({ o: o0, x: o.x * W, y: o.y * H, w: w * o.scale, h: h * o.scale, rot: (o.rot * Math.PI) / 180 });
   }
 
   /* --- Gestos sobre la vista previa ---
@@ -1055,6 +1246,11 @@
       if (!isSel(type, target.id)) select({ type, id: target.id });
       st.hist.push(snapshot());
       st.fut = [];
+      if (type === "ov" && target.keys?.length) {
+        // con fotogramas clave: se parte del valor animado en este instante
+        Object.assign(target, pickKeys(ovFrame(target, st.t - target.start), OV_KEYS));
+        st.liveOv = target.id;
+      }
       gest = { type, target, start: pt, x0: target.x, y0: target.y, moved: false, pinch: null };
     } else if (ptrs.size === 2) {
       if (gest && gest.type !== "view") {
@@ -1116,6 +1312,9 @@
       return;
     }
     if (ptrs.size === 0) {
+      const T0 = gest.target;
+      if (gest.type === "ov" && T0.keys?.length && gest.moved) upsertKey(T0.keys, st.t - T0.start, pickKeys(T0, OV_KEYS));
+      st.liveOv = null;
       if (!gest.moved) st.hist.pop();
       else { st.lastKey = ""; changed(false); renderPanel(); undoHint(); }
       gest = null;
@@ -1132,6 +1331,19 @@
     g.save();
     g.fillStyle = "#000";
     g.fillRect(0, 0, W, H);
+    // efectos en cada golpe del ritmo
+    frameFx = { scale: 1, sx: 0, sy: 0 };
+    let flashA = 0;
+    const bf = st.p.beatFx;
+    if (bf && (bf.flash || bf.zoom || bf.shake) && st.beatT?.length) {
+      const bi = lastBeatBefore(st.beatT, t);
+      if (bi >= 0 && bi % (bf.every || 1) === 0) {
+        const dt = t - st.beatT[bi];
+        if (bf.zoom && dt < 0.22) frameFx.scale = 1 + 0.09 * easeInOut(1 - dt / 0.22);
+        if (bf.shake && dt < 0.25) { const a = 1 - dt / 0.25; frameFx.sx = Math.sin(dt * 90) * 0.022 * a; frameFx.sy = Math.cos(dt * 70) * 0.012 * a; }
+        if (bf.flash && dt < 0.15) flashA = 0.7 * (1 - dt / 0.15);
+      }
+    }
     const i = activeIndex(t);
     if (i >= 0 && t >= st.L[i].start) { // en un espacio entre clips se ve negro
       const o = st.L[i];
@@ -1160,11 +1372,18 @@
         }
       } else drawClip(g, o, lt, W, H);
     }
+    if (flashA > 0) { g.fillStyle = `rgba(255,255,255,${flashA.toFixed(3)})`; g.fillRect(0, 0, W, H); }
     if (ui) st.hits = [];
     if (layers) {
       for (const o of st.p.overlays) if (t >= o.start && t < ovEnd(o)) drawOverlay(g, o, t - o.start, W, H, ui);
       for (const tx of st.p.texts) if (t >= tx.start && t < tx.end) drawText(g, tx, t - tx.start, W, H, ui);
     }
+    // abrir desde negro / cerrar a negro
+    const T = total(), fi = st.p.fadeIn || 0, fo = st.p.fadeOut || 0;
+    let blk = 0;
+    if (fi && t < fi) blk = 1 - t / fi;
+    if (fo && t > T - fo) blk = Math.max(blk, 1 - (T - t) / fo);
+    if (blk > 0) { g.fillStyle = `rgba(0,0,0,${clamp(blk, 0, 1).toFixed(3)})`; g.fillRect(0, 0, W, H); }
     g.restore();
   }
 
@@ -1195,11 +1414,27 @@
     st.t0 = st.t;
     st.a0 = st.actx.currentTime;
     startAudios(st.t);
+    scheduleFade(st.t);
     $("#stPlay").textContent = "❚❚";
     loop();
   }
 
+  function scheduleFade(t) {
+    const g = st.fadeG.gain, now = st.actx.currentTime;
+    g.cancelScheduledValues(now);
+    const T = total(), fi = st.p.fadeIn || 0, fo = st.p.fadeOut || 0;
+    const v = (x) => clamp(Math.min(1, fi ? x / fi : 1, fo ? (T - x) / fo : 1), 0, 1);
+    g.setValueAtTime(v(t), now);
+    if (fi && t < fi) g.linearRampToValueAtTime(1, now + (fi - t));
+    if (fo && t < T) {
+      const s0 = Math.max(t, T - fo);
+      if (s0 > t) g.setValueAtTime(v(s0), now + (s0 - t));
+      g.linearRampToValueAtTime(0, now + (T - t));
+    }
+  }
+
   function pause() {
+    if (st.fadeG) { st.fadeG.gain.cancelScheduledValues(0); st.fadeG.gain.value = 1; }
     st.playing = false;
     cancelAnimationFrame(st.raf);
     stopAudios();
@@ -1308,24 +1543,49 @@
 
   // Puntos donde "imanta" un bloque al arrastrarlo: cabezal, cortes entre clips, bordes de textos/audios y golpes del ritmo.
   function snapPoints(exceptId) {
-    const pts = [0, total(), st.t];
-    for (const o of st.L) pts.push(o.start, o.end);
-    for (const x of st.p.texts) if (x.id !== exceptId) pts.push(x.start, x.end);
-    for (const o of st.p.overlays) if (o.id !== exceptId) pts.push(o.start, ovEnd(o));
+    // edges = inicio y fin de los otros bloques (límite de apoyo, siempre activo y suave)
+    const edges = [0];
+    for (const o of st.L) if (o.c.id !== exceptId) edges.push(o.start, o.end);
+    for (const x of st.p.texts) if (x.id !== exceptId) edges.push(x.start, x.end);
+    for (const o of st.p.overlays) if (o.id !== exceptId) edges.push(o.start, ovEnd(o));
+    for (const a of st.p.audios) if (a.id !== exceptId) edges.push(a.start, a.start + a.dur);
+    const pts = [...edges, total(), st.t, ...(st.p.marks || [])];
+    pts.edges = edges;
     for (const a of st.p.audios) {
       if (a.id === exceptId) continue;
-      pts.push(a.start, a.start + a.dur);
       const e = bufOf(a);
       if (e?.beats) for (const b of e.beats.times) if (b >= a.offset && b <= a.offset + a.dur) pts.push(a.start + b - a.offset);
     }
     return pts;
   }
-  function snap(t, pts) {
-    if (!st.magnet) return t; // imán apagado: movimiento totalmente libre
-    const lim = 10 / st.pps;
-    let best = t, d = lim;
-    for (const p of pts) { const k = Math.abs(p - t); if (k < d) { d = k; best = p; } }
+  // Límite de apoyo: cerca (8 px) del inicio o fin de otro bloque se "apoya" en él y aparece una guía;
+  // si sigues arrastrando se suelta (no bloquea). Con 🧲 Imán también se pega al cabezal, cortes, marcas y ritmo.
+  function trySnap(t, pts) {
+    const list = st.magnet ? pts : pts.edges || [];
+    const lim = (st.magnet ? 10 : 8) / st.pps;
+    let best = null;
+    for (const p of list) { const k = Math.abs(p - t); if (k < lim && (!best || k < best.d)) best = { v: p, d: k }; }
     return best;
+  }
+  function snap(t, pts) {
+    const r = trySnap(t, pts);
+    if (r) { showGuide(r.v); return r.v; }
+    return t;
+  }
+  // un bloque se apoya por su inicio o por su final, el que esté más cerca de un borde
+  function snapSpan(s, len, pts) {
+    const a = trySnap(s, pts), b = trySnap(s + len, pts);
+    if (a && (!b || a.d <= b.d)) { showGuide(a.v); return a.v; }
+    if (b) { showGuide(b.v); return b.v - len; }
+    return s;
+  }
+  let guideT = 0;
+  function showGuide(t) {
+    const g = $("#stGuide");
+    g.style.left = Math.round(tl.clientWidth / 2) + t * st.pps + "px";
+    g.hidden = false;
+    clearTimeout(guideT);
+    guideT = setTimeout(() => (g.hidden = true), 250);
   }
 
   // Arrastre con el dedo. onMove(segundos, dyPx) mientras se mueve; onEnd(segundos, movió, dyPx) al soltar.
@@ -1435,6 +1695,11 @@
     }
     r.style.backgroundImage = `repeating-linear-gradient(90deg, #3a3a42 0 1px, transparent 1px ${pps}px)`;
     r.style.backgroundPosition = pad + "px 100%";
+    for (const m of st.p.marks || []) {
+      const k = el("i", "st-mark");
+      k.style.left = pad + m * pps + "px";
+      r.append(k);
+    }
   }
 
   function renderTimeline() {
@@ -1475,7 +1740,8 @@
       if (e?.thumb) b.style.backgroundImage = `url("${e.thumb}")`;
       b.append(el("span", "", o.d.toFixed(1) + "s"));
       const kind = (o.c.kind === "video" ? "🎬" : "🖼") + (o.c.kind === "video" && o.c.speed !== 1 ? " " + o.c.speed + "x" : "") + (o.c.muted ? " 🔇" : "") + (o.c.crop || o.c.rot90 || o.c.flip ? " ⛶" : "") + (e ? "" : " ⚠");
-      b.append(el("span", "st-kind", kind));
+      b.append(el("span", "st-kind", kind + (isLowRes(o.c) ? " SD" : "")));
+      for (const k of o.c.keys || []) { const m = el("i", "st-kf"); m.style.left = k.t * pps + "px"; b.append(m); }
       b.addEventListener("click", (ev) => { ev.stopPropagation(); if (!st.justDragged) select({ type: "clip", id: o.c.id }); });
       // mover libremente: horizontal = cambiar de lugar o dejar espacio; hacia abajo = pasar a capa
       let marker = null, plan = null;
@@ -1554,14 +1820,13 @@
       b.style.width = Math.max(14, (end - o.start) * pps - 2) + "px";
       const e = st.els.get(o.id);
       if (e?.thumb) b.style.backgroundImage = `url("${e.thumb}")`;
+      for (const k of o.keys || []) { const m = el("i", "st-kf"); m.style.left = k.t * pps + "px"; b.append(m); }
       b.append(el("b", "", o.kind === "sticker" ? (o.txt != null ? "T " + o.txt : o.emoji || o.badge || "▬ " + o.bar) + (o.sound ? " 🔊" : "") : (o.kind === "video" ? "▣ Video" : "◉ Foto") + (o.chroma ? " 🟩" : "") + (o.crop || o.rot90 || o.flip ? " ⛶" : "")));
       b.addEventListener("click", (ev) => { ev.stopPropagation(); if (!st.justDragged) select({ type: "ov", id: o.id }); });
       const pts = snapPoints(o.id);
       const len = end - o.start;
       const moveTo = (ds) => {
-        const s0 = Math.max(0, o.start + ds);
-        const s1 = snap(s0, pts), s2 = snap(s0 + len, pts) - len;
-        return Math.max(0, Math.abs(s1 - s0) <= Math.abs(s2 - s0) ? s1 : s2);
+        return Math.max(0, snapSpan(Math.max(0, o.start + ds), len, pts));
       };
       attachDrag(b, (ds, dy) => {
         const s0 = moveTo(ds);
@@ -1614,9 +1879,7 @@
       const pts = snapPoints(tx.id);
       const len = tx.end - tx.start;
       const moveTo = (ds) => {
-        const s = Math.max(0, tx.start + ds);
-        const s1 = snap(s, pts), s2 = snap(s + len, pts) - len;
-        return Math.max(0, Math.abs(s1 - s) <= Math.abs(s2 - s) ? s1 : s2);
+        return Math.max(0, snapSpan(Math.max(0, tx.start + ds), len, pts));
       };
       attachDrag(b, (ds) => { const s = moveTo(ds); b.style.left = X(s) + "px"; tag(b, fmt(s)); },
         (ds, moved) => { if (!moved) return; const s = moveTo(ds); mutate(() => { tx.start = s; tx.end = s + len; }).then(() => afterDrop({ type: "text", id: tx.id })); },
@@ -1648,14 +1911,12 @@
       const wpx = Math.max(14, a.dur * pps - 2);
       b.style.width = wpx + "px";
       if (e) b.style.backgroundImage = `url("${waveURL(a, wpx, sel)}")`;
-      const label = (a.src === "media" ? "🎬 " : a.rec ? "🎙 " : "♫ ") + (e?.name || "Audio no encontrado") + (a.fx !== "none" ? " · " + FX.find((f) => f[0] === a.fx)?.[1] : "") + (a.loop ? " · 🔁" : "");
+      const label = (a.src === "media" ? "🎬 " : a.rec ? "🎙 " : "♫ ") + (a.name || e?.name || "Audio no encontrado") + (a.fx !== "none" ? " · " + FX.find((f) => f[0] === a.fx)?.[1] : "") + (a.loop ? " · 🔁" : "");
       b.append(el("b", "", label));
       b.addEventListener("click", (ev) => { ev.stopPropagation(); if (!st.justDragged) select({ type: "audio", id: a.id }); });
       const pts = snapPoints(a.id);
       const moveTo = (ds) => {
-        const s = Math.max(0, a.start + ds);
-        const s1 = snap(s, pts), s2 = snap(s + a.dur, pts) - a.dur;
-        return Math.max(0, Math.abs(s1 - s) <= Math.abs(s2 - s) ? s1 : s2);
+        return Math.max(0, snapSpan(Math.max(0, a.start + ds), a.dur, pts));
       };
       attachDrag(b, (ds) => { const s = moveTo(ds); b.style.left = X(s) + "px"; tag(b, fmt(s)); },
         (ds, moved) => { if (!moved) return; const s = moveTo(ds); mutate(() => { a.start = s; }).then(() => afterDrop({ type: "audio", id: a.id })); },
@@ -1697,6 +1958,7 @@
     st.expectScroll = -1;
     st.t = clamp(tl.scrollLeft / st.pps, 0, total());
     requestDraw();
+    if (st.tool === "ckey" || st.tool === "okey") { clearTimeout(st.kpT); st.kpT = setTimeout(renderPanel, 150); }
   });
   tl.addEventListener("pointerdown", () => { if (st.playing) pause(); });
   $("#stTracks").addEventListener("click", () => { if (st.sel) select(null); });
@@ -1729,6 +1991,7 @@
       await ensureBufs();
     }
     relayout();
+    st.beatT = beatTimes();
     st.t = clamp(st.t, 0, total());
     if (st.sel && !findSel()) { st.sel = null; st.tool = null; renderPanel(); }
     renderTimeline();
@@ -1821,7 +2084,7 @@
       const c = findSel();
       const v = c?.kind === "video";
       return [
-        ["back", "‹", "Atrás"], ["split", "✂", "Dividir"],
+        ["back", "‹", "Atrás"], ["split", "✂", "Dividir"], ["vert", "▯", "A vertical"], ["cfx", "✺", "Efectos"], ["ckey", "◆", "Animar"],
         v ? ["trim", "⇤⇥", "Recortar"] : ["dur", "⏱", "Duración"],
         ...(v ? [["speed", "⏩", "Velocidad"], ["vol", "🔊", "Volumen"], ["sep", "⇣♫", "Separar audio"]] : []),
         ["crop", "⛶", "Encuadre"], ["filter", "◐", "Filtros"], ["motion", "↗", "Movimiento"], ["fit", "⤢", "Ajuste"], ["trans", "⇄", "Transición"],
@@ -1839,7 +2102,7 @@
       const o = findSel();
       const k = o?.kind;
       return [
-        ["back", "‹", "Atrás"], ...(k === "sticker" ? [["ostk", "😀", "Cambiar"]] : []), ["omove", "✥", "Tamaño y giro"], ["oanim", "✦", "Animación"],
+        ["back", "‹", "Atrás"], ...(k === "sticker" ? [["ostk", "😀", "Cambiar"]] : []), ["omove", "✥", "Tamaño y giro"], ["okey", "◆", "Animar"], ["oanim", "✦", "Animación"],
         ...(k !== "sticker" ? [["ocrop", "⛶", "Encuadre"], ["oshape", "◯", "Forma"]] : []), ["oopa", "◐", "Opacidad"],
         ...(k !== "sticker" ? [["tomain", "⇡", "A pista principal"]] : []),
         ...(k === "video" ? [["otrim", "⇤⇥", "Recortar"], ["ovol", "🔊", "Volumen"], ["ochroma", "🟩", "Fondo verde"]] : []),
@@ -1859,7 +2122,8 @@
       ];
     }
     return [
-      ["add", "＋", "Medios"], ["vaudio", "🎚", "Audio videos"], ["snap", "📸", "Captura"], ["text", "T", "Texto"], ["sticker", "😀", "Stickers"], ["pip", "▣", "Superponer"], ["subs", "CC", "Subtítulos"], ["aadd", "♫", "Audio"], ["rec", "🎙", "Voz en off"], ["hooks", "🪝", "Ganchos"],
+      ["add", "＋", "Medios"], ["bcut", "✂♪", "Cortar al ritmo"], ["style", "✨", "Estilos"], ["bfx", "⚡", "Al ritmo"],
+      ["vaudio", "🎚", "Audio videos"], ["snap", "📸", "Captura"], ["text", "T", "Texto"], ["sticker", "😀", "Stickers"], ["pip", "▣", "Superponer"], ["subs", "CC", "Subtítulos"], ["aadd", "♫", "Audio"], ["rec", "🎙", "Voz en off"], ["hooks", "🪝", "Ganchos"],
       ["magnet", "🧲", "Imán"], ...(st.p?.clips.some((c) => c.gap) ? [["gaps", "⇥⇤", "Quitar espacios"]] : []),
       ["format", "▭", "Formato"], ["safe", "◰", "Zona segura"], ["transAll", "⇄", "Transiciones"], ["filtersAll", "◐", "Filtros"],
     ];
@@ -2009,7 +2273,8 @@
   async function separateAudio(it, start, isOverlay) {
     if (!isOverlay && it.speed !== 1) { toast("Pon la velocidad en Normal para separar el audio"); return null; }
     const dur = isOverlay ? it.trimEnd - it.trimStart : clipDur(it);
-    const a = newAudioBlock("media", it.src, start, dur, { offset: it.trimStart, volume: it.volume ?? 1 });
+    const name = isOverlay ? "Audio del video superpuesto" : `Audio del clip ${st.p.clips.indexOf(it) + 1}`;
+    const a = newAudioBlock("media", it.src, start, dur, { offset: it.trimStart, volume: it.volume ?? 1, name });
     if (!(await loadBuf(a))) { toast("Este video no tiene audio"); return null; }
     await mutate((p) => { it.muted = true; p.audios.push(a); }, { rebuild: true });
     toast("Audio separado: ahora puedes moverlo, recortarlo y ponerle efectos");
@@ -2402,6 +2667,165 @@
       case "ocolor":
         return showPanel("Color de la etiqueta",
           chips(COLORS.map((c) => [c, "●"]), ov.color, (v) => mutate(() => { ov.color = v; }), true));
+      case "vert": {
+        const set = (vals) => mutate(() => Object.assign(c, vals)).then(renderPanel);
+        const sl = (lab, min, max, step, key, show, dflt) => slider(lab, min, max, step, c[key] ?? dflt, show, (v) => mutate(() => { c[key] = v; }, { key: key + c.id }));
+        return showPanel("▯ Adaptar a vertical (encuadre libre)",
+          chips([
+            ["fitblur", "Encajar + fondo difuminado"], ["fitblack", "Encajar + fondo negro"], ["fitwhite", "Encajar + fondo blanco"],
+            ["fillc", "Llenar · centro"], ["filll", "Llenar · izquierda"], ["fillr", "Llenar · derecha"], ["mid", "Zoom intermedio"],
+          ], null, (v) => set({
+            fitblur: { fit: "contain", bg: "blur", zoom: 1, panX: 0, panY: 0 },
+            fitblack: { fit: "contain", bg: "black", zoom: 1, panX: 0, panY: 0 },
+            fitwhite: { fit: "contain", bg: "white", zoom: 1, panX: 0, panY: 0 },
+            fillc: { fit: "cover", zoom: 1, panX: 0, panY: 0 },
+            filll: { fit: "cover", zoom: 1, panX: 1, panY: 0 },
+            fillr: { fit: "cover", zoom: 1, panX: -1, panY: 0 },
+            mid: { fit: "contain", bg: "blur", zoom: 1.55, panX: 0, panY: 0 },
+          }[v]), true),
+          sl("Zoom", 0.5, 3, 0.01, "zoom", (v) => Math.round(v * 100) + "%", 1),
+          sl("Horizontal", -1, 1, 0.01, "panX", (v) => (v > 0 ? "← " : v < 0 ? "→ " : "") + Math.round(Math.abs(v) * 100) + "%", 0),
+          sl("Vertical", -1, 1, 0.01, "panY", (v) => (v > 0 ? "↑ " : v < 0 ? "↓ " : "") + Math.round(Math.abs(v) * 100) + "%", 0),
+          row(btn("⛶ Recorte libre", () => openCrop(c)), btn("◆ Seguir con animación", () => { st.tool = "ckey"; renderTools(); renderPanel(); })),
+          btn("Aplicar a todos los videos horizontales", () => mutate((p) => p.clips.forEach((x) => {
+            const e = st.els.get(x.id);
+            const [w, h] = e ? srcSize(e) : [0, 0];
+            if (x.kind === "video" && w > h) Object.assign(x, { fit: c.fit, bg: c.bg, zoom: c.zoom, panX: c.panX, panY: c.panY });
+          })).then(() => toast("Aplicado a los videos horizontales")), "btn wide"),
+          el("p", "hint", "Para que el encuadre siga a la persona, usa “◆ Seguir con animación”: pon claves en distintos momentos con distinto desplazamiento."));
+      }
+      case "cfx": {
+        const sl = (lab, key) => slider(lab, 0, 1, 0.01, c[key] || 0, pct, (v) => mutate(() => { c[key] = v; }, { key: key + c.id }));
+        return showPanel("✺ Efectos del clip",
+          sl("Resplandor", "glow"), sl("Grano", "grain"), sl("Viñeta", "vignette"), sl("Temblor", "shake"),
+          c.kind === "video" ? label("Rampa de velocidad") : "",
+          c.kind === "video" ? chips(RAMP_LIST, c.ramp || "none", (v) => mutate(() => { c.ramp = v; }).then(() => { const o = st.L.find((x) => x.c === c); st.t = o.start; play(); }), true) : "",
+          btn("Aplicar estos efectos a todos los clips", () => mutate((p) => p.clips.forEach((x) => {
+            x.glow = c.glow; x.grain = c.grain; x.vignette = c.vignette; x.shake = c.shake;
+            if (x.kind === "video" && c.kind === "video") x.ramp = c.ramp;
+          })).then(() => toast("Efectos aplicados a todo")), "btn wide"));
+      }
+      case "ckey": {
+        const o = st.L.find((x) => x.c === c);
+        const ltNow = () => clamp(st.t - st.L.find((x) => x.c === c).start, 0, o.d); // siempre en el cabezal actual
+        const lt = ltNow();
+        const cur = clipFrame(c, lt);
+        const setV = (n, v) => mutate(() => {
+          const l = ltNow();
+          if (c.keys?.length) upsertKey(c.keys, l, { ...pickKeys(clipFrame(c, l), CLIP_KEYS), [n]: v });
+          else c[{ z: "zoom", x: "panX", y: "panY" }[n]] = v;
+        }, { key: "ck" + n + c.id });
+        return showPanel(`◆ Animar el clip (${c.keys?.length || 0} claves) · en ${fmt(lt)}`,
+          slider("Zoom", 0.5, 3, 0.01, cur.z, (v) => Math.round(v * 100) + "%", (v) => setV("z", v)),
+          slider("Horizontal", -1, 1, 0.01, cur.x, (v) => Math.round(v * 100) + "", (v) => setV("x", v)),
+          slider("Vertical", -1, 1, 0.01, cur.y, (v) => Math.round(v * 100) + "", (v) => setV("y", v)),
+          row(btn("◆ Clave aquí", () => mutate(() => { const l = ltNow(); c.keys ||= []; upsertKey(c.keys, l, pickKeys(clipFrame(c, l), CLIP_KEYS)); }).then(renderPanel)),
+              btn("Quitar clave aquí", () => mutate(() => { const l = ltNow(); c.keys = (c.keys || []).filter((k) => Math.abs(k.t - l) >= 0.06); if (!c.keys.length) delete c.keys; }).then(renderPanel))),
+          c.keys?.length ? chips(c.keys.map((k) => [k.t, "◆ " + fmt(k.t)]), null, (t) => { st.t = o.start + t; requestDraw(); setScroll(); renderPanel(); }, true) : "",
+          c.keys?.length ? btn("Quitar todas las claves", () => mutate(() => { delete c.keys; }).then(renderPanel), "btn wide") : "",
+          el("p", "hint", "Mueve el cabezal, pon una clave y cambia zoom o posición; luego otra clave en otro momento: Mog anima suavemente entre ellas."));
+      }
+      case "okey": {
+        const ltNow = () => clamp(st.t - ov.start, 0, ovEnd(ov) - ov.start);
+        const lt = ltNow();
+        return showPanel(`◆ Animar la capa (${ov.keys?.length || 0} claves) · en ${fmt(lt)}`,
+          row(btn("◆ Clave aquí", () => mutate(() => { const l = ltNow(); ov.keys ||= []; upsertKey(ov.keys, l, pickKeys(ovFrame(ov, l), OV_KEYS)); }).then(renderPanel)),
+              btn("Quitar clave aquí", () => mutate(() => { const l = ltNow(); ov.keys = (ov.keys || []).filter((k) => Math.abs(k.t - l) >= 0.06); if (!ov.keys.length) delete ov.keys; }).then(renderPanel))),
+          ov.keys?.length ? chips(ov.keys.map((k) => [k.t, "◆ " + fmt(k.t)]), null, (t) => { st.t = ov.start + t; requestDraw(); setScroll(); renderPanel(); }, true) : "",
+          ov.keys?.length ? btn("Quitar todas las claves", () => mutate(() => { delete ov.keys; }).then(renderPanel), "btn wide") : "",
+          el("p", "hint", "Pon una clave, mueve el cabezal y luego arrastra, agranda o gira la capa sobre el video: se guarda otra clave sola y Mog anima entre ellas."));
+      }
+      case "bfx": {
+        const bf = (st.p.beatFx ||= {});
+        const n = st.beatT?.length || 0;
+        const tog = (k, lab) => {
+          const l = el("label", "check row");
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.checked = !!bf[k];
+          cb.addEventListener("change", () => mutate((p) => { p.beatFx = { ...p.beatFx, [k]: cb.checked }; }).then(() => { st.t = Math.max(0, (st.beatT?.[2] ?? 1) - 0.4); play(); }));
+          l.append(cb, document.createTextNode(" " + lab));
+          return l;
+        };
+        return showPanel("⚡ Efectos al ritmo y fundidos",
+          el("p", "hint", n ? `Golpes: ${n} (${st.p.marks?.length ? "tus marcas" : "ritmo detectado en la música"}).` : "Agrega una música (♫ Audio) o marca golpes en ✂♪ Cortar al ritmo para usar estos efectos."),
+          tog("flash", "⚪ Flash blanco en cada golpe"), tog("zoom", "🔍 Zoom de golpe"), tog("shake", "〰 Temblor en cada golpe"),
+          label("Cada cuántos golpes"),
+          chips([[1, "Cada golpe"], [2, "Cada 2"], [4, "Cada 4"]], bf.every || 1, (v) => mutate((p) => { p.beatFx = { ...p.beatFx, every: v }; })),
+          slider("Abrir de negro", 0, 4, 0.1, st.p.fadeIn || 0, secs, (v) => mutate((p) => { p.fadeIn = v; }, { key: "fin" })),
+          slider("Cerrar a negro", 0, 4, 0.1, st.p.fadeOut || 0, secs, (v) => mutate((p) => { p.fadeOut = v; }, { key: "fout" })));
+      }
+      case "style": {
+        const apply = (k) => mutate((p) => {
+          const vids = (x) => x.kind === "video";
+          p.clips.forEach((x, i) => {
+            const base = { glow: 0, grain: 0, vignette: 0, shake: 0, ramp: "none" };
+            if (k === "bn") Object.assign(x, base, { filter: "noir", glow: 0.3, grain: 0.35, vignette: 0.5, trans: i ? "flash" : "none" });
+            if (k === "warm") Object.assign(x, base, { filter: "quemado", glow: 0.55, grain: 0.2, vignette: 0.15, ramp: vids(x) ? "velocity" : "none", trans: i ? "blur" : "none" });
+            if (k === "collage") Object.assign(x, base, { filter: "none", fit: "contain", bg: "blur", zoom: 0.82, motion: i % 2 ? "out" : "in", trans: i ? "slide" : "none" });
+            if (k === "clean") Object.assign(x, base, { filter: "none", trans: "none" });
+          });
+          p.beatFx = { bn: { flash: true, zoom: true, every: 1 }, warm: { zoom: true, shake: true, every: 2 }, collage: { zoom: false }, clean: {} }[k];
+          p.fadeIn = { bn: 1.5, warm: 1, collage: 0.6, clean: 0 }[k];
+          p.fadeOut = { bn: 1.2, warm: 1, collage: 0.6, clean: 0 }[k];
+        }).then(() => { toast("Estilo aplicado ✨ Dale ▶ para verlo"); renderPanel(); });
+        return showPanel("✨ Estilos de edit (un toque)",
+          btn("🖤 Edit B/N · alto contraste, grano, flash y zoom al ritmo", () => apply("bn"), "btn wide"),
+          btn("🔥 Edit cálido · blanco quemado, resplandor, velocity", () => apply("warm"), "btn wide"),
+          btn("🖼 Collage · encajado con fondo difuminado y deslizar", () => apply("collage"), "btn wide"),
+          btn("↺ Limpio · quitar efectos", () => apply("clean"), "btn wide"),
+          el("p", "hint", "Para que los efectos caigan en el ritmo, agrega tu música y usa ✂♪ Cortar al ritmo. Puedes ajustar cada clip después (✺ Efectos)."));
+      }
+      case "bcut": {
+        const tracks = st.p.audios.filter((a) => bufOf(a));
+        if (!tracks.length && !st.p.marks?.length) {
+          return showPanel("✂♪ Cortar al ritmo", el("p", "hint", "Primero agrega la canción: ♫ Audio (o separa el audio de un video con 🎚 Audio videos)."),
+            btn("♫ Agregar música", () => { st.tool = "aadd"; renderTools(); renderPanel(); }, "btn wide"));
+        }
+        const o = cutOpts;
+        if (!tracks.find((a) => a.id === o.track)) o.track = tracks[0]?.id;
+        const tr = tracks.find((a) => a.id === o.track);
+        const info = tr ? `${detectBeats(bufOf(tr)).bpm} BPM detectados en “${tr.name || bufOf(tr).name}”` : "";
+        const mute = el("label", "check row");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = o.mute;
+        cb.addEventListener("change", () => { o.mute = cb.checked; });
+        mute.append(cb, document.createTextNode(" Silenciar el audio original de los videos"));
+        return showPanel("✂♪ Cortar al ritmo",
+          tracks.length > 1 ? label("Canción") : "",
+          tracks.length > 1 ? chips(tracks.map((a) => [a.id, "♫ " + (a.name || bufOf(a).name)]), o.track, (v) => { o.track = v; renderPanel(); }, true) : "",
+          el("p", "hint", info + (st.p.marks?.length ? ` · Tienes ${st.p.marks.length} marcas tuyas.` : "")),
+          st.p.marks?.length ? chips([["beats", "Usar el ritmo detectado"], ["marks", "Usar mis marcas"]], o.src, (v) => { o.src = v; }) : "",
+          label("Cortar cada"),
+          chips([[1, "Golpe"], [2, "2 golpes"], [4, "4 golpes"]], o.every, (v) => { o.every = v; }),
+          slider("Intro lenta", 0, 12, 0.5, o.intro, secs, (v) => { o.intro = v; }),
+          mute,
+          btn("✂ Cortar mis videos y fotos al ritmo", () => cutToBeat(), "btn wide primary"),
+          btn("🥁 Marcar golpes tocando", () => { st.tool = "tap"; renderTools(); renderPanel(); }, "btn wide"),
+          el("p", "hint", "Mog reparte tus clips en trozos que cambian con la música, tomando momentos distintos de cada video. Puedes deshacerlo con ↶."));
+      }
+      case "tap": {
+        const status = el("p", "hint", "Toca ▶ Empezar: suena el reel desde el inicio y tú tocas el botón grande en cada golpe que quieras marcar.");
+        const big = el("button", "tap-btn", "TOCA EN CADA GOLPE");
+        const marks = [];
+        big.disabled = true;
+        big.addEventListener("pointerdown", (ev) => {
+          ev.preventDefault();
+          if (!st.playing) return;
+          marks.push(+st.t.toFixed(3));
+          big.classList.remove("hit"); void big.offsetWidth; big.classList.add("hit");
+          status.textContent = `${marks.length} marcas`;
+        });
+        const startB = btn("▶ Empezar", () => { st.t = 0; big.disabled = false; play(); status.textContent = "Marcando… toca en cada golpe"; }, "btn");
+        const doneB = btn("✓ Guardar marcas", () => {
+          pause();
+          if (!marks.length) return toast("No marcaste golpes");
+          mutate((p) => { p.marks = marks.slice().sort((a, b) => a - b); }).then(() => { cutOpts.src = "marks"; toast(`${marks.length} marcas guardadas`); st.tool = "bcut"; renderTools(); renderPanel(); });
+        }, "btn primary");
+        return showPanel("🥁 Marcar golpes tocando", status, big, row(startB, doneB),
+          st.p.marks?.length ? btn("Borrar mis marcas", () => mutate((p) => { delete p.marks; }).then(renderPanel), "btn wide") : "");
+      }
       case "snap": {
         const res = el("div", "snap-res");
         const inc = el("label", "check row");
@@ -3016,6 +3440,74 @@
     renderTimeline();
     requestDraw();
     toast(newClips.length === 1 ? "Clip agregado" : `${newClips.length} clips agregados`);
+    const low = newClips.filter(isLowRes);
+    const long = newClips.find((c) => c.kind === "video" && c.srcDur > 20);
+    setTimeout(() => {
+      if (low.length) toast(`⚠ ${low.length === 1 ? "Un video es" : low.length + " videos son"} de baja resolución (SD): en 1080p se verán borrosos. Exporta en 720p o usa ▯ A vertical → Encajar.`, 5000);
+      if (long) {
+        select({ type: "clip", id: long.id }, "trim");
+        if (!low.length) toast("Video largo: elige el trozo que quieres usar con Inicio y Fin", 3500);
+      }
+    }, 1200);
+  }
+
+  // Baja resolución: el lado corto del video es menor al 60 % del lado corto del formato
+  function isLowRes(c) {
+    if (c.kind !== "video") return false;
+    const e = st.els.get(c.id);
+    const [w, h] = e ? srcSize(e) : [0, 0];
+    return !!w && Math.min(w, h) < Math.min(F().w, F().h) * 0.6;
+  }
+
+  /* ---------------- Cortar al ritmo ---------------- */
+
+  const cutOpts = { track: null, src: "beats", every: 2, intro: 0, mute: true };
+  async function cutToBeat() {
+    const tr = st.p.audios.find((a) => a.id === cutOpts.track && bufOf(a));
+    let times = null;
+    if (cutOpts.src === "marks" && st.p.marks?.length) times = [...st.p.marks];
+    else if (tr) {
+      const b = detectBeats(bufOf(tr));
+      times = b.times.filter((x) => x >= tr.offset && x <= tr.offset + tr.dur).map((x) => tr.start + x - tr.offset);
+    }
+    if (!times?.length) return toast("No encontré golpes en la música");
+    const end = tr ? tr.start + tr.dur : Math.max(total(), times[times.length - 1] + 1);
+    const first = times.findIndex((x) => x >= Math.max(0.3, cutOpts.intro));
+    if (first < 0) return toast("La intro es más larga que la canción");
+    const bounds = [0];
+    for (let i = first; i < times.length; i += cutOpts.every) {
+      if (times[i] - bounds[bounds.length - 1] >= 0.15 && times[i] < end - 0.15) bounds.push(times[i]);
+    }
+    bounds.push(end);
+    const segs = bounds.slice(1).map((b, i) => b - bounds[i]);
+    const srcs = st.p.clips.filter((c) => c.kind === "video" || c.kind === "photo");
+    if (!srcs.length) return toast("Agrega videos o fotos primero");
+    // ronda entre tus clips; de cada video se toman momentos repartidos a lo largo de todo el video
+    const per = srcs.map(() => []);
+    segs.forEach((d, j) => per[j % srcs.length].push(j));
+    const out = new Array(segs.length);
+    srcs.forEach((c, si) => {
+      const list = per[si], n = list.length;
+      list.forEach((j, q) => {
+        const d = segs[j];
+        const base = { ...structuredClone(c), id: uid(), gap: 0, trans: "none" };
+        delete base.keys;
+        if (c.kind !== "video") { out[j] = { ...base, dur: d }; return; }
+        let sp = c.speed || 1;
+        if (d * sp > c.srcDur) sp = c.srcDur / d;
+        const need = d * sp;
+        const from = c.trimStart, to = Math.max(from + need, c.trimEnd);
+        const free = Math.max(0, Math.min(to, c.srcDur) - need - from);
+        const s0 = clamp(from + (n > 1 ? (free * q) / (n - 1) : free / 2), 0, c.srcDur - need);
+        out[j] = { ...base, speed: sp, trimStart: s0, trimEnd: s0 + need, muted: cutOpts.mute ? true : c.muted };
+      });
+    });
+    await mutate((p) => { p.clips = out; }, { rebuild: true });
+    select(null);
+    st.t = 0;
+    setScroll();
+    requestDraw();
+    toast(`Listo: ${out.length} cortes al ritmo ✂♪ Dale ▶ para verlo`, 3000);
   }
 
   $("#stAddDone").addEventListener("click", () => {
@@ -3277,7 +3769,9 @@
     q.innerHTML = "";
     q.append(chips([["720", "720p · más rápido y liviano"], ["1080", "1080p · mejor calidad"]], quality, (v) => { quality = v; }, true));
     const T = total();
-    $("#pubEst").textContent = `Duración: ${fmtTime(T)}. El video se crea en tiempo real (tarda ${Math.ceil(T)} s). Mantén la pantalla encendida y Mog abierta.`;
+    const lowN = st.p.clips.filter(isLowRes).length;
+    if (lowN && !st.qualityChosen) { quality = "720"; q.innerHTML = ""; q.append(chips([["720", "720p · más rápido y liviano"], ["1080", "1080p · mejor calidad"]], quality, (v) => { quality = v; st.qualityChosen = true; }, true)); }
+    $("#pubEst").textContent = (lowN ? `⚠ ${lowN} video(s) de baja resolución: 720p es suficiente para ellos. ` : "") + `Duración: ${fmtTime(T)}. El video se crea en tiempo real (tarda ${Math.ceil(T)} s). Mantén la pantalla encendida y Mog abierta.`;
     const pl = $("#pubPlats");
     pl.innerHTML = "";
     pl.append(chips([["tiktok", "TikTok"], ["reels", "Instagram"], ["shorts", "YouTube Shorts"], ["fb", "Facebook"]], pubPlat, (v) => { pubPlat = v; }, true));
@@ -3373,11 +3867,14 @@
       },
     };
     rec.start(250);
+    try { st.wake = await navigator.wakeLock?.request("screen"); } catch {} // pantalla encendida mientras se exporta
     play();
   }
 
   function finishExport() {
     const ex = st.exp;
+    try { st.wake?.release(); } catch {}
+    st.wake = null;
     if (!ex) return;
     drawFrame(ex.g, total(), ex.W, ex.H);
     st.exp = null;

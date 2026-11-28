@@ -27,7 +27,12 @@ Pestaña **Reels**: editor tipo CapCut para crear videos para TikTok, Instagram 
 - **Texto como sticker con sonido:** escribe un texto (o convierte uno con “A sticker”), dale estilo, muévelo, gíralo y
   ponle un sonido que suena al aparecer: efectos de Mog (Boom, Whoosh, Ding, Pop, sin derechos de autor) o tus audios.
   Guárdalo en 💾 Mis stickers para reusarlo en cualquier reel.
-- **Deshacer rápido:** después de mover, recortar o borrar aparece “↶ Deshacer” para dejarlo como estaba.
+- **Deshacer / rehacer:** ↶ ↷ junto a − + debajo de la vista previa (el ↶ parpadea tras cada cambio, sin avisos que tapen).
+- **Acercar la vista previa:** pellizca con dos dedos fuera de un elemento para ampliar (hasta 6x) y acomodar stickers con
+  precisión; un dedo desplaza; doble toque o la etiqueta 🔍 vuelve a la vista normal. No cambia el video.
+- **📸 Captura:** guarda el cuadro actual (con o sin textos y stickers) en la Galería; úsalo como sticker o clip.
+- **🎚 Audio videos:** activa/silencia, ajusta el volumen o separa el audio de cada video, y graba tu voz mientras lo ves.
+- **Volumen independiente** para cada clip, video superpuesto, pista y sonido de sticker, de 0 a 400 % (con limitador).
 - **Barra de censura estilo “MOGGED”:** barra negra con letras rojas (gruesa o fina, blanca o barra roja), texto editable,
   inclinable con los dedos para ponerla sobre los ojos.
 - **Stickers:** emojis, etiquetas (SÍGUEME, LINK EN BIO, PARTE 2…) y tus fotos, con animaciones (pop, rebote, latido, flotar, girar, vibrar).

@@ -123,7 +123,15 @@
     const AC = window.AudioContext || window.webkitAudioContext;
     st.actx = new AC();
     st.master = st.actx.createGain();
-    st.master.connect(st.actx.destination);
+    // limitador: permite subir volúmenes (hasta 400 %) sin que el sonido se rompa
+    st.out = st.actx.createDynamicsCompressor();
+    st.out.threshold.value = -3;
+    st.out.knee.value = 2;
+    st.out.ratio.value = 20;
+    st.out.attack.value = 0.003;
+    st.out.release.value = 0.2;
+    st.master.connect(st.out);
+    st.out.connect(st.actx.destination);
   }
 
   // Los reels guardados antes tenían una sola "música": se convierte en una pista de audio.
@@ -973,56 +981,110 @@
     if (ui) st.hits.push({ o, x: o.x * W, y: o.y * H, w: w * o.scale, h: h * o.scale, rot: (o.rot * Math.PI) / 180 });
   }
 
-  /* --- Mover con el dedo sobre la vista previa: 1 dedo mueve, 2 dedos agrandan y giran --- */
+  /* --- Gestos sobre la vista previa ---
+     · 1 dedo sobre un sticker/capa/texto: moverlo · 2 dedos sobre él: agrandar y girar
+     · 2 dedos fuera de un elemento: acercar la VISTA (no cambia el video) · 1 dedo con la vista acercada: desplazarse
+     · doble toque: volver a la vista normal */
   const wrapEl = $("#stWrap");
-  const ptrs = new Map();
+  const ptrs = new Map();  // coordenadas en el lienzo
+  const cptrs = new Map(); // coordenadas en pantalla
   let gest = null;
+  const vz = { s: 1, x: 0, y: 0 };
+  let lastTap = 0;
   const canvasPoint = (ev) => {
     const r = cv.getBoundingClientRect();
     return { x: ((ev.clientX - r.left) * cv.width) / r.width, y: ((ev.clientY - r.top) * cv.height) / r.height };
   };
+  function applyView() {
+    const W = wrapEl.clientWidth, H = wrapEl.clientHeight;
+    vz.s = clamp(vz.s, 1, 6);
+    vz.x = clamp(vz.x, W * (1 - vz.s), 0);
+    vz.y = clamp(vz.y, H * (1 - vz.s), 0);
+    if (vz.s <= 1.01) { vz.s = 1; vz.x = vz.y = 0; }
+    const tf = vz.s === 1 ? "" : `translate(${vz.x}px, ${vz.y}px) scale(${vz.s})`;
+    cv.style.transform = $("#stSafe").style.transform = tf;
+    const badge = $("#stVz");
+    badge.hidden = vz.s === 1;
+    badge.textContent = `🔍 ${vz.s.toFixed(1)}x · tocar para volver`;
+  }
+  function resetView() { vz.s = 1; vz.x = vz.y = 0; applyView(); }
+  $("#stVz").addEventListener("pointerdown", (ev) => ev.stopPropagation());
+  $("#stVz").addEventListener("click", (ev) => { ev.stopPropagation(); resetView(); });
+
   function hitTest(pt) {
     for (let i = st.hits.length - 1; i >= 0; i--) {
       const h = st.hits[i];
       const dx = pt.x - h.x, dy = pt.y - h.y;
       const c = Math.cos(-h.rot), s = Math.sin(-h.rot);
       const lx = dx * c - dy * s, ly = dx * s + dy * c;
-      // margen de toque generoso: al menos 24 px de pantalla
-      const pad = Math.max(cv.width * 0.03, (24 * cv.width) / Math.max(1, cv.getBoundingClientRect().width));
+      // margen de toque: al menos 20 px de pantalla
+      const pad = Math.max(cv.width * 0.02, (20 * cv.width) / Math.max(1, cv.getBoundingClientRect().width));
       if (Math.abs(lx) <= h.w / 2 + pad && Math.abs(ly) <= h.h / 2 + pad) return h;
     }
     return null;
   }
+  const twoClient = () => {
+    const [a, b] = [...cptrs.values()];
+    return { d: Math.hypot(b.x - a.x, b.y - a.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 };
+  };
+  function startViewPinch() {
+    const r = wrapEl.getBoundingClientRect();
+    const t = twoClient();
+    const mx = t.mx - r.left, my = t.my - r.top;
+    gest = { type: "view", moved: true, pinch: { d0: t.d, s0: vz.s, px: (mx - vz.x) / vz.s, py: (my - vz.y) / vz.s } };
+  }
+
   wrapEl.addEventListener("pointerdown", (ev) => {
     if (!st.p || st.exp) return;
     const pt = canvasPoint(ev);
     ptrs.set(ev.pointerId, pt);
+    cptrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
     try { wrapEl.setPointerCapture(ev.pointerId); } catch {}
     if (st.playing) pause();
     if (ptrs.size === 1) {
-      let h = hitTest(pt);
-      // si ya hay una capa o texto seleccionado y visible, se puede mover/pellizcar tocando en cualquier parte
-      if (!h && st.sel && (st.sel.type === "ov" || st.sel.type === "text")) {
-        const cur = findSel();
-        const on = cur && (st.sel.type === "ov" ? st.t >= cur.start && st.t < ovEnd(cur) : st.t >= cur.start && st.t < cur.end);
-        if (on) h = st.sel.type === "ov" ? { o: cur } : { tx: cur };
+      const h = hitTest(pt);
+      if (!h) {
+        // doble toque en un espacio vacío: vista normal
+        const now = Date.now();
+        if (now - lastTap < 320) { resetView(); lastTap = 0; } else lastTap = now;
+        gest = { type: "view", moved: false, c0: { x: ev.clientX, y: ev.clientY }, x0: vz.x, y0: vz.y };
+        return;
       }
-      if (!h) { gest = null; return; }
       const target = h.o || h.tx;
       const type = h.o ? "ov" : "text";
       if (!isSel(type, target.id)) select({ type, id: target.id });
       st.hist.push(snapshot());
       st.fut = [];
       gest = { type, target, start: pt, x0: target.x, y0: target.y, moved: false, pinch: null };
-    } else if (ptrs.size === 2 && gest) {
-      const [a, b] = [...ptrs.values()];
-      gest.pinch = { d0: Math.hypot(b.x - a.x, b.y - a.y), a0: Math.atan2(b.y - a.y, b.x - a.x), s0: gest.type === "ov" ? gest.target.scale : gest.target.size, r0: gest.target.rot || 0 };
+    } else if (ptrs.size === 2) {
+      if (gest && gest.type !== "view") {
+        const [a, b] = [...ptrs.values()];
+        gest.pinch = { d0: Math.hypot(b.x - a.x, b.y - a.y), a0: Math.atan2(b.y - a.y, b.x - a.x), s0: gest.type === "ov" ? gest.target.scale : gest.target.size, r0: gest.target.rot || 0 };
+      } else startViewPinch();
     }
   });
   wrapEl.addEventListener("pointermove", (ev) => {
     if (!ptrs.has(ev.pointerId) || !gest) return;
     const pt = canvasPoint(ev);
     ptrs.set(ev.pointerId, pt);
+    cptrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (gest.type === "view") {
+      if (gest.pinch && cptrs.size >= 2) {
+        const r = wrapEl.getBoundingClientRect();
+        const t = twoClient();
+        vz.s = clamp(gest.pinch.s0 * (t.d / Math.max(1, gest.pinch.d0)), 1, 6);
+        vz.x = t.mx - r.left - gest.pinch.px * vz.s;
+        vz.y = t.my - r.top - gest.pinch.py * vz.s;
+        applyView();
+      } else if (gest.c0 && vz.s > 1) {
+        const dx = ev.clientX - gest.c0.x, dy = ev.clientY - gest.c0.y;
+        if (Math.hypot(dx, dy) > 3) gest.moved = true;
+        vz.x = gest.x0 + dx;
+        vz.y = gest.y0 + dy;
+        applyView();
+      }
+      return;
+    }
     const T = gest.target;
     if (ptrs.size >= 2 && gest.pinch) {
       const [a, b] = [...ptrs.values()];
@@ -1037,8 +1099,8 @@
       if (gest.type === "ov") {
         T.x = clamp(gest.x0 + dx, 0, 1);
         T.y = clamp(gest.y0 + dy, 0, 1);
-        if (Math.abs(T.x - 0.5) < 0.015) T.x = 0.5; // imán al centro
-        if (Math.abs(T.y - 0.5) < 0.015) T.y = 0.5;
+        if (Math.abs(T.x - 0.5) < 0.012) T.x = 0.5; // imán suave al centro
+        if (Math.abs(T.y - 0.5) < 0.012) T.y = 0.5;
       } else T.y = clamp(gest.y0 + dy, 0.03, 0.97);
     }
     gest.moved ||= !!gest.pinch;
@@ -1046,10 +1108,16 @@
   });
   const endGesture = (ev) => {
     ptrs.delete(ev.pointerId);
+    cptrs.delete(ev.pointerId);
     if (!gest) return;
+    if (gest.type === "view") {
+      if (ptrs.size === 0) gest = null;
+      else if (ptrs.size === 1) { const c = [...cptrs.values()][0]; gest = { type: "view", moved: true, c0: c, x0: vz.x, y0: vz.y }; }
+      return;
+    }
     if (ptrs.size === 0) {
       if (!gest.moved) st.hist.pop();
-      else { st.lastKey = ""; changed(false); renderPanel(); undoToast(gest.type === "ov" ? "Capa movida" : "Texto movido"); }
+      else { st.lastKey = ""; changed(false); renderPanel(); undoHint(); }
       gest = null;
     } else if (ptrs.size === 1) {
       const pt = [...ptrs.values()][0];
@@ -1059,7 +1127,8 @@
   wrapEl.addEventListener("pointerup", endGesture);
   wrapEl.addEventListener("pointercancel", endGesture);
 
-  function drawFrame(g, t, W, H, ui = false) {
+
+  function drawFrame(g, t, W, H, ui = false, layers = true) {
     g.save();
     g.fillStyle = "#000";
     g.fillRect(0, 0, W, H);
@@ -1092,8 +1161,10 @@
       } else drawClip(g, o, lt, W, H);
     }
     if (ui) st.hits = [];
-    for (const o of st.p.overlays) if (t >= o.start && t < ovEnd(o)) drawOverlay(g, o, t - o.start, W, H, ui);
-    for (const tx of st.p.texts) if (t >= tx.start && t < tx.end) drawText(g, tx, t - tx.start, W, H, ui);
+    if (layers) {
+      for (const o of st.p.overlays) if (t >= o.start && t < ovEnd(o)) drawOverlay(g, o, t - o.start, W, H, ui);
+      for (const tx of st.p.texts) if (t >= tx.start && t < tx.end) drawText(g, tx, t - tx.start, W, H, ui);
+    }
     g.restore();
   }
 
@@ -1178,6 +1249,7 @@
     tiny.width = 40;
     tiny.height = Math.max(8, Math.round((40 * f.h) / f.w));
     renderSafe();
+    if (typeof resetView === "function") resetView();
     requestDraw();
   }
   // Reajusta la vista previa cuando cambia el espacio (girar el teléfono, abrir o cerrar un panel)
@@ -1280,7 +1352,7 @@
         node.removeEventListener("pointercancel", up);
         if (moved) { st.justDragged = true; setTimeout(() => (st.justDragged = false), 60); }
         const n0 = st.changes || 0;
-        Promise.resolve(onEnd(secs(), moved, dy)).then(() => { if (moved && (st.changes || 0) > n0) undoToast("Bloque cambiado"); });
+        Promise.resolve(onEnd(secs(), moved, dy)).then(() => { if (moved && (st.changes || 0) > n0) undoHint(); });
       };
       node.addEventListener("pointermove", mv);
       node.addEventListener("pointerup", up);
@@ -1663,26 +1735,12 @@
     scheduleSave();
   }
 
-  // Aviso con botón "Deshacer" después de mover, recortar o borrar
-  let undoTimer = 0;
-  function undoToast(msg) {
-    let b = $("#undoBar");
-    if (!b) {
-      b = el("div", "undo-bar");
-      b.id = "undoBar";
-      const btnU = el("button", "", "↶ Deshacer");
-      btnU.addEventListener("click", async () => {
-        b.hidden = true;
-        await undoRedo(st.hist, st.fut);
-        toast("Deshecho: volvió como estaba ↶");
-      });
-      b.append(el("span"), btnU);
-      document.body.append(b);
-    }
-    b.querySelector("span").textContent = msg;
-    b.hidden = false;
-    clearTimeout(undoTimer);
-    undoTimer = setTimeout(() => (b.hidden = true), 5000);
+  // Después de mover, recortar o borrar: el botón ↶ (junto a − +) parpadea un momento, sin avisos que tapen la vista.
+  function undoHint() {
+    const b = $("#stUndo");
+    b.classList.remove("pulse");
+    void b.offsetWidth;
+    b.classList.add("pulse");
   }
 
   async function undoRedo(from, to) {
@@ -1783,7 +1841,7 @@
         ...(k === "video" ? [["otrim", "⇤⇥", "Recortar"], ["ovol", "🔊", "Volumen"], ["ochroma", "🟩", "Fondo verde"]] : []),
         ...(k === "sticker" && (o.badge || o.bar || o.txt != null) ? [["otext", "✎", "Texto"]] : []),
         ...(k === "sticker" && o.txt != null ? [["otstyle", "Aa", "Estilo"]] : []),
-        ...(k === "sticker" ? [["osnd", "🔊", "Sonido"], ["osave", "💾", "Guardar"]] : []),
+        ...(k === "sticker" ? [["osnd", "🎵", "Sonido"], ...(o.sound ? [["osvol", "🔊", "Volumen"]] : []), ["osave", "💾", "Guardar"]] : []),
         ...(k === "sticker" && o.bar ? [["obar", "▬", "Estilo"]] : []),
         ...(k === "sticker" && o.badge ? [["ocolor", "🎨", "Color"]] : []),
         ["ofront", "⬆", "Al frente"], ["oback", "⬇", "Al fondo"], ["odup", "⧉", "Duplicar"], ["odel", "🗑", "Borrar", "danger"],
@@ -1797,7 +1855,7 @@
       ];
     }
     return [
-      ["add", "＋", "Medios"], ["text", "T", "Texto"], ["sticker", "😀", "Stickers"], ["pip", "▣", "Superponer"], ["subs", "CC", "Subtítulos"], ["aadd", "♫", "Audio"], ["rec", "🎙", "Voz en off"], ["hooks", "🪝", "Ganchos"],
+      ["add", "＋", "Medios"], ["vaudio", "🎚", "Audio videos"], ["snap", "📸", "Captura"], ["text", "T", "Texto"], ["sticker", "😀", "Stickers"], ["pip", "▣", "Superponer"], ["subs", "CC", "Subtítulos"], ["aadd", "♫", "Audio"], ["rec", "🎙", "Voz en off"], ["hooks", "🪝", "Ganchos"],
       ["magnet", "🧲", "Imán"], ...(st.p?.clips.some((c) => c.gap) ? [["gaps", "⇥⇤", "Quitar espacios"]] : []),
       ["format", "▭", "Formato"], ["safe", "◰", "Zona segura"], ["transAll", "⇄", "Transiciones"], ["filtersAll", "◐", "Filtros"],
     ];
@@ -1850,13 +1908,10 @@
         return select({ type: "text", id: t.id }, "edit");
       }
       case "sep": {
-        if (c.speed !== 1) return toast("Pon la velocidad en Normal para separar el audio");
         const o = st.L.find((x) => x.c.id === c.id);
-        const a = newAudioBlock("media", c.src, o.start, o.d, { offset: c.trimStart, volume: c.volume });
-        if (!(await loadBuf(a))) return toast("Este video no tiene audio");
-        await mutate((p) => { c.muted = true; p.audios.push(a); }, { rebuild: true });
-        select({ type: "audio", id: a.id });
-        return toast("Audio separado: ahora puedes moverlo, recortarlo y ponerle efectos");
+        const a = await separateAudio(c, o.start, false);
+        if (a) select({ type: "audio", id: a.id });
+        return;
       }
       case "split": {
         const o = st.L.find((x) => x.c.id === c.id);
@@ -1889,7 +1944,7 @@
       case "del":
         await mutate((p) => { p.clips = p.clips.filter((x) => x !== c); }, { rebuild: true });
         select(null);
-        return undoToast("Clip borrado");
+        return undoHint();
       case "tdup": {
         const b = { ...tx, id: uid() };
         await mutate((p) => p.texts.push(b));
@@ -1904,7 +1959,7 @@
       case "tdel":
         await mutate((p) => { p.texts = p.texts.filter((x) => x !== tx); });
         select(null);
-        return undoToast("Texto borrado");
+        return undoHint();
       case "asplit": {
         const a = findSel();
         const cut = st.t - a.start;
@@ -1934,16 +1989,39 @@
       case "odel":
         await mutate((p) => { p.overlays = p.overlays.filter((x) => x.id !== st.sel.id); }, { rebuild: true });
         select(null);
-        return undoToast("Capa borrada");
+        return undoHint();
       case "adel":
         await mutate((p) => { p.audios = p.audios.filter((x) => x.id !== st.sel.id); });
         select(null);
-        return undoToast("Audio borrado");
+        return undoHint();
       default:
         st.tool = st.tool === id ? null : id;
         renderTools();
         renderPanel();
     }
+  }
+
+  // Saca el audio de un video (clip o capa) a su propia pista y silencia el video.
+  async function separateAudio(it, start, isOverlay) {
+    if (!isOverlay && it.speed !== 1) { toast("Pon la velocidad en Normal para separar el audio"); return null; }
+    const dur = isOverlay ? it.trimEnd - it.trimStart : clipDur(it);
+    const a = newAudioBlock("media", it.src, start, dur, { offset: it.trimStart, volume: it.volume ?? 1 });
+    if (!(await loadBuf(a))) { toast("Este video no tiene audio"); return null; }
+    await mutate((p) => { it.muted = true; p.audios.push(a); }, { rebuild: true });
+    toast("Audio separado: ahora puedes moverlo, recortarlo y ponerle efectos");
+    return a;
+  }
+
+  // Cuadro actual en la resolución del formato (para guardarlo como imagen)
+  async function captureFrame(layers = true) {
+    const f = F();
+    const c = document.createElement("canvas");
+    c.width = f.w;
+    c.height = f.h;
+    syncVideos(st.t);
+    await waitSeeks();
+    drawFrame(c.getContext("2d"), st.t, f.w, f.h, false, layers);
+    return new Promise((r) => c.toBlob(r, "image/jpeg", 0.92));
   }
 
   /* ---------------- Paneles de cada herramienta ---------------- */
@@ -1981,6 +2059,21 @@
     i.addEventListener("input", () => { o.textContent = show(+i.value); onInput(+i.value); });
     w.append(el("span", "", label), i, o);
     return w;
+  }
+
+  // Control de volumen 0–400 % con botones rápidos
+  function volSlider(value, onInput) {
+    const wrap = el("div", "vol-ctl");
+    const sl = slider("Volumen", 0, 4, 0.05, value, (v) => Math.round(v * 100) + "%", onInput);
+    const set = (v) => { const i = sl.querySelector("input"); i.value = v; sl.querySelector("output").textContent = Math.round(v * 100) + "%"; onInput(v); };
+    const quick = el("div", "vol-quick");
+    for (const [v, t] of [[0, "0%"], [0.5, "50%"], [1, "100%"], [2, "200%"], [4, "400%"]]) {
+      const b = el("button", "", t);
+      b.addEventListener("click", () => set(v));
+      quick.append(b);
+    }
+    wrap.append(sl, quick);
+    return wrap;
   }
 
   const btn = (label, onClick, cls = "btn") => { const b = el("button", cls, label); b.addEventListener("click", onClick); return b; };
@@ -2025,8 +2118,9 @@
         cb.checked = c.muted;
         cb.addEventListener("change", () => mutate(() => { c.muted = cb.checked; }));
         mute.append(cb, document.createTextNode(" Silenciar el audio de este video"));
-        return showPanel("Volumen del video",
-          slider("Volumen", 0, 2, 0.05, c.volume, pct, (v) => mutate(() => { c.volume = v; }, { key: "vol" + c.id })), mute);
+        return showPanel("🔊 Volumen de este clip de video (" + fmt(st.L.find((x) => x.c === c)?.start || 0) + ")",
+          volSlider(c.volume, (v) => mutate(() => { c.volume = v; if (v > 0) c.muted = false; }, { key: "vol" + c.id })), mute,
+          el("p", "hint", "Solo cambia este clip. Los demás videos, audios y stickers tienen su propio volumen."));
       }
       case "filter":
       case "filtersAll": {
@@ -2212,10 +2306,17 @@
         return showPanel("Texto del sticker", inp,
           ov.bar != null ? chips(BARS.map((t) => [t, t]), null, (t) => { inp.value = t; mutate(() => { ov.bar = t; }); }, true) : "");
       }
+      case "osvol": {
+        const name = audios.find((x) => x.id === ov.sound?.audioId)?.name || "sonido";
+        return showPanel("🔊 Volumen del sonido de este sticker (" + name + ")",
+          volSlider(ov.sound?.volume ?? 1, (v) => mutate(() => { ov.sound.volume = v; }, { key: "osv" + ov.id })),
+          row(btn("▶ Probar", () => { st.t = Math.max(0, ov.start - 0.3); play(); }), btn("Cambiar sonido", () => { st.tool = "osnd"; renderTools(); renderPanel(); })),
+          el("p", "hint", "Solo cambia el sonido de este sticker. Puedes subirlo hasta 400 %."));
+      }
       case "otstyle":
         return showPanel("Estilo del texto", chips(TSTYLES.filter((x) => x[0] !== "karaoke"), ov.tstyle || "box", (v) => mutate(() => { ov.tstyle = v; }), true));
       case "osnd": {
-        const vol = slider("Volumen", 0, 2, 0.05, ov.sound?.volume ?? 1, pct, (v) => { if (ov.sound) mutate(() => { ov.sound.volume = v; }, { key: "osv" + ov.id }); });
+        const vol = ov.sound ? volSlider(ov.sound.volume ?? 1, (v) => mutate(() => { ov.sound.volume = v; }, { key: "osv" + ov.id })) : "";
         const setSound = async (audioId) => {
           await mutate(() => { ov.sound = audioId ? { audioId, volume: ov.sound?.volume ?? 1 } : undefined; if (!audioId) delete ov.sound; }, { rebuild: true });
           renderPanel();
@@ -2281,7 +2382,8 @@
         cb.checked = ov.muted;
         cb.addEventListener("change", () => mutate(() => { ov.muted = cb.checked; }));
         l.append(cb, document.createTextNode(" Silenciar este video"));
-        return showPanel("Volumen", slider("Volumen", 0, 2, 0.05, ov.volume, pct, (v) => mutate(() => { ov.volume = v; }, { key: "ov" + ov.id })), l);
+        return showPanel("🔊 Volumen del video superpuesto", volSlider(ov.volume, (v) => mutate(() => { ov.volume = v; if (v > 0) ov.muted = false; }, { key: "ov" + ov.id })), l,
+          el("p", "hint", "Solo cambia este video superpuesto."));
       }
       case "ochroma": {
         const l = el("label", "check row");
@@ -2296,6 +2398,66 @@
       case "ocolor":
         return showPanel("Color de la etiqueta",
           chips(COLORS.map((c) => [c, "●"]), ov.color, (v) => mutate(() => { ov.color = v; }), true));
+      case "snap": {
+        const res = el("div", "snap-res");
+        const inc = el("label", "check row");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = true;
+        inc.append(cb, document.createTextNode(" Incluir textos y stickers"));
+        const go = btn("📸 Capturar el cuadro en " + fmt(st.t), async () => {
+          go.disabled = true;
+          try {
+            const blob = await captureFrame(cb.checked);
+            const id = uid();
+            await DB.put("photos", { id, blob, rendered: null, text: "", style: "bar", size: 7, sigOn: true, audioId: null, created: Date.now() + Math.random() });
+            await refreshGallery();
+            res.innerHTML = "";
+            const img = el("img");
+            img.src = URL.createObjectURL(blob);
+            res.append(img,
+              row(btn("◉ Usar como sticker", () => {
+                const ov = { ...newOvPhoto(id, st.t, Math.min(Math.max(total(), st.t + 1), st.t + 3)), shape: "round", scale: 0.8 };
+                mutate((p) => p.overlays.push(ov), { rebuild: true }).then(() => select({ type: "ov", id: ov.id }, "omove"));
+              }), btn("🖼 Insertar como clip", () => addClips([photoClip(id, { fit: "cover", dur: 3, motion: "none" })]))),
+              btn("⬇ Guardar en el teléfono", () => saveOrShare(blob, `${safeName()}-captura.jpg`, false), "btn wide"));
+            toast("Captura guardada en tu Galería 📸");
+          } finally { go.disabled = false; }
+        }, "btn wide primary");
+        return showPanel("Captura del video", go, inc,
+          el("p", "hint", "Guarda el cuadro donde está el cabezal blanco como imagen en tu Galería. Luego puedes ponerle frases, usarla de portada, de sticker o como clip."),
+          res);
+      }
+      case "vaudio": {
+        const vids = [
+          ...st.L.filter((o) => o.c.kind === "video").map((o) => ({ it: o.c, start: o.start, label: "🎬 Clip", ov: false })),
+          ...st.p.overlays.filter((o) => o.kind === "video").map((o) => ({ it: o, start: o.start, label: "▣ Video superpuesto", ov: true })),
+        ];
+        const actions = [
+          btn("🎙 Grabar mi voz mientras veo el video", () => { st.tool = "rec"; renderTools(); renderPanel(); }, "btn wide primary"),
+          btn("♫ Agregar música o audio", () => { st.tool = "aadd"; renderTools(); renderPanel(); }, "btn wide"),
+        ];
+        if (!vids.length) return showPanel("Audio de los videos", el("p", "hint", "Aún no hay videos en este reel. Puedes grabar tu voz o agregar música."), ...actions);
+        const list = el("div", "va-list");
+        for (const v of vids) {
+          const it = v.it;
+          const r = el("div", "va-row" + (it.muted ? " off" : ""));
+          const head = el("button", "va-name");
+          const e = st.els.get(it.id);
+          if (e?.thumb) { const im = el("img"); im.src = e.thumb; head.append(im); }
+          head.append(el("span", "", `${v.label} · ${fmt(v.start)}`));
+          head.addEventListener("click", () => { st.t = v.start + 0.05; requestDraw(); setScroll(); });
+          const mute = btn(it.muted ? "🔇 Sin sonido" : "🔊 Con sonido", () => mutate(() => { it.muted = !it.muted; }).then(renderPanel), "va-btn");
+          const sep = btn("⇣♫ Separar", () => separateAudio(it, v.start, v.ov).then(renderPanel), "va-btn");
+          r.append(head, row(mute, sep), volSlider(it.volume ?? 1, (x) => mutate(() => { it.volume = x; if (x > 0 && it.muted) it.muted = false; }, { key: "va" + it.id })));
+          list.append(r);
+        }
+        return showPanel("Audio de los videos",
+          row(btn("🔇 Silenciar todos", () => mutate(() => vids.forEach((v) => { v.it.muted = true; })).then(renderPanel)),
+              btn("🔊 Activar todos", () => mutate(() => vids.forEach((v) => { v.it.muted = false; })).then(renderPanel))),
+          list, ...actions,
+          el("p", "hint", "“Separar” saca el audio del video a su propia pista para moverlo, recortarlo o ponerle efectos."));
+      }
       case "aadd": {
         const at = clamp(st.t, 0, Math.max(0, T - 0.1));
         const add = async (src, ref) => {
@@ -2322,8 +2484,8 @@
         return showPanel("Voz en off", go, status);
       }
       case "avol":
-        return showPanel("Volumen",
-          slider("Volumen", 0, 2, 0.05, a.volume, pct, (v) => mutate(() => { a.volume = v; }, { key: "av" + a.id })),
+        return showPanel("🔊 Volumen de la pista: " + (bufOf(a)?.name || "audio"),
+          volSlider(a.volume, (v) => mutate(() => { a.volume = v; }, { key: "av" + a.id })),
           (() => {
             const l = el("label", "check row");
             const cb = document.createElement("input");
@@ -2337,11 +2499,8 @@
             l.append(cb, document.createTextNode(" 🔁 Repetir hasta llenar el reel"));
             return l;
           })(),
-          (() => {
-            const vids = st.p.clips.filter((x) => x.kind === "video");
-            return vids.length ? slider("Audio de videos", 0, 2, 0.05, vids[0].volume, pct, (v) => mutate(() => vids.forEach((x) => { x.volume = v; }), { key: "ov" })) : "";
-          })(),
-          btn("▶ Escuchar desde esta pista", () => { st.t = a.start; play(); }, "btn wide"));
+          btn("▶ Escuchar desde esta pista", () => { st.t = a.start; play(); }, "btn wide"),
+          el("p", "hint", "Solo cambia esta pista. El sonido de los videos se controla en 🎚 Audio videos."));
       case "afade":
         return showPanel("Fundidos (entrada y salida suave)",
           slider("Entrada", 0, 5, 0.1, a.fadeIn, secs, (v) => mutate(() => { a.fadeIn = v; }, { key: "afi" + a.id })),
@@ -2946,7 +3105,6 @@
 
   function closeStudio(refresh = true) {
     if (!st.p) return;
-    if ($("#undoBar")) $("#undoBar").hidden = true;
     const r = abortRecording();
     if (r) { try { r.rec.stop(); } catch {} r.stream.getTracks().forEach((t) => t.stop()); }
     pause();
@@ -3143,7 +3301,7 @@
     ensureAudio();
     await st.actx.resume();
     const dest = st.actx.createMediaStreamDestination();
-    st.master.connect(dest);
+    st.out.connect(dest);
     const stream = new MediaStream([...canvas.captureStream(30).getVideoTracks(), ...dest.stream.getAudioTracks()]);
     const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: q === 1 ? 8_000_000 : 5_000_000, audioBitsPerSecond: 160_000 });
     const chunks = [];
@@ -3180,7 +3338,7 @@
     for (const e of st.els.values()) if (e.kind === "video") e.el.pause();
     $("#stPlay").textContent = "▶";
     ex.rec.onstop = () => {
-      try { st.master.disconnect(ex.dest); } catch {}
+      try { st.out.disconnect(ex.dest); } catch {}
       if (ex.cancelled) { $("#pubProgress").hidden = true; $("#pubSetup").hidden = false; return; }
       const type = ex.mime.split(";")[0];
       if (out.url) URL.revokeObjectURL(out.url);

@@ -380,20 +380,50 @@ function blobToBase64(blob) {
   });
 }
 
-// Android: guarda en Documentos/Mog o abre el menú de compartir del sistema.
+// Android: escribe el archivo POR PARTES. Antes se mandaba el video entero convertido a texto (base64) en un solo
+// mensaje y, con videos grandes, Android se quedaba sin memoria y cerraba la app.
+const CHUNK = 786432; // 768 KB (múltiplo de 3 para que cada parte en base64 se pueda unir)
+async function writeBlobNative(blob, path, directory, onProgress) {
+  let off = 0;
+  do {
+    const data = await blobToBase64(blob.slice(off, off + CHUNK));
+    if (off === 0) await Cap.Filesystem.writeFile({ path, data, directory, recursive: true });
+    else await Cap.Filesystem.appendFile({ path, data, directory });
+    off += CHUNK;
+    onProgress?.(Math.min(1, off / Math.max(1, blob.size)));
+  } while (off < blob.size);
+  return (await Cap.Filesystem.getUri({ path, directory })).uri;
+}
+
+let saving = false;
 async function nativeSave(blob, filename) {
+  if (saving) return toast("Espera, se está guardando…");
+  saving = true;
+  const isVideo = (blob.type || "").startsWith("video");
+  const big = blob.size > 4e6;
+  const progress = (r) => { if (big) toast(`Guardando… ${Math.round(r * 100)}%`, 1500); };
   try {
-    await Cap.Filesystem.writeFile({ path: "Mog/" + filename, data: await blobToBase64(blob), directory: "DOCUMENTS", recursive: true });
-    toast("Guardado en Documentos/Mog ✓", 3000);
-  } catch (e) {
-    console.warn(e);
+    // 1) carpeta pública Películas/Mog o Imágenes/Mog: aparece en la galería
+    try {
+      await writeBlobNative(blob, (isVideo ? "Movies/Mog/" : "Pictures/Mog/") + filename, "EXTERNAL_STORAGE", progress);
+      return toast(`Guardado en ${isVideo ? "Películas" : "Imágenes"} › Mog ✓`, 3500);
+    } catch (e) { console.warn("Sin acceso a la carpeta pública", e); }
+    // 2) Documentos/Mog
+    try {
+      await writeBlobNative(blob, "Mog/" + filename, "DOCUMENTS", progress);
+      return toast("Guardado en Documentos › Mog ✓", 3500);
+    } catch (e) { console.warn(e); }
+    // 3) último recurso: menú de compartir (Guardar en Drive, Galería, WhatsApp…)
+    saving = false;
     await nativeShare(blob, filename);
+  } finally {
+    saving = false;
   }
 }
 async function nativeShare(blob, filename) {
   try {
-    const r = await Cap.Filesystem.writeFile({ path: filename, data: await blobToBase64(blob), directory: "CACHE" });
-    await Cap.Share.share({ title: "Mog", files: [r.uri] });
+    const uri = await writeBlobNative(blob, filename, "CACHE");
+    await Cap.Share.share({ title: "Mog", files: [uri] });
   } catch (e) {
     if (!/cancel/i.test(e?.message || "")) toast("No se pudo compartir: " + (e?.message || e), 3500);
   }

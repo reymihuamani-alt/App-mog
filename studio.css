@@ -237,3 +237,16 @@
 .vol-ctl { background: var(--surface); border-radius: 12px; padding: 4px 10px 8px; margin: 4px 0; }
 .vol-quick { display: flex; gap: 6px; }
 .vol-quick button { flex: 1; border: 1px solid var(--line); background: var(--surface-2); border-radius: 8px; padding: 6px 0; font-size: 12px; font-weight: 700; cursor: pointer; }
+
+/* ---------------- Vista previa a pantalla completa ---------------- */
+.pv { background: #000; display: grid; place-items: center; z-index: 30; overflow: hidden; }
+.pv canvas { display: block; }
+.pv-x { position: absolute; top: calc(8px + env(safe-area-inset-top, 0px)); right: 8px; z-index: 2; background: rgba(0,0,0,.55); border-radius: 50%; color: #fff; }
+.pv-label { position: absolute; top: calc(16px + env(safe-area-inset-top, 0px)); left: 14px; z-index: 2; font-size: 12px; font-weight: 700; background: rgba(0,0,0,.55); padding: 4px 10px; border-radius: 99px; }
+.pv-play {
+  position: absolute; z-index: 2; border: 0; border-radius: 99px; padding: 14px 26px; font-size: 20px; font-weight: 800;
+  background: rgba(255,255,255,.92); color: #000; cursor: pointer;
+}
+.pv-bar { position: absolute; left: 12px; right: 12px; bottom: calc(14px + var(--safe-b)); height: 4px; border-radius: 4px; background: rgba(255,255,255,.25); overflow: hidden; z-index: 2; }
+.pv-bar i { display: block; height: 100%; width: 0; background: #fff; }
+.st-bar #stPreview { margin-right: 4px; }

@@ -1216,6 +1216,7 @@
       st.t = T;
       if (st.exp) return finishExport();
       pause();
+      if (st.pv) { $("#pvPlay").hidden = false; $("#pvPlay").textContent = "↻ Ver de nuevo"; $("#pvProg").style.width = "100%"; }
       setScroll();
       return;
     }
@@ -1223,6 +1224,9 @@
     if (st.exp) {
       drawFrame(st.exp.g, st.t, st.exp.W, st.exp.H);
       st.exp.progress(st.t / T);
+    } else if (st.pv) {
+      drawFrame(st.pv.g, st.t, st.pv.W, st.pv.H);
+      $("#pvProg").style.width = (st.t / T) * 100 + "%";
     } else {
       drawFrame(ctx, st.t, cv.width, cv.height);
       setScroll();
@@ -3282,6 +3286,51 @@
     openSheet("#publish");
   }
   $("#stExport").addEventListener("click", openPublish);
+
+  /* ---------------- Vista previa a pantalla completa (sin exportar) ---------------- */
+
+  function openPreview() {
+    if (!st.L.length) return toast("Agrega fotos o videos primero");
+    pause();
+    const f = F();
+    const k = Math.min(innerWidth / f.w, innerHeight / f.h);
+    const c = $("#pvCv");
+    c.style.width = Math.round(f.w * k) + "px";
+    c.style.height = Math.round(f.h * k) + "px";
+    const res = Math.min(1, (f.w * k * Math.min(2, devicePixelRatio || 1)) / f.w);
+    c.width = even(f.w * res);
+    c.height = even(f.h * res);
+    st.pv = { g: c.getContext("2d"), W: c.width, H: c.height };
+    $("#pvPlay").hidden = true;
+    $("#pvProg").style.width = "0";
+    $("#pv").hidden = false;
+    st.t = 0;
+    syncVideos(0);
+    drawFrame(st.pv.g, 0, st.pv.W, st.pv.H);
+    play();
+  }
+  function closePreview() {
+    if (!st.pv) return;
+    pause();
+    st.pv = null;
+    $("#pv").hidden = true;
+    $("#studio").hidden = false;
+    document.body.style.overflow = "hidden";
+    setScroll();
+    requestDraw();
+  }
+  $("#stPreview").addEventListener("click", openPreview);
+  $("#pvClose").addEventListener("click", closePreview);
+  // tocar la pantalla: pausar / seguir; al final, ver de nuevo
+  const pvToggle = () => {
+    if (!st.pv) return;
+    if (st.playing) { pause(); $("#pvPlay").hidden = false; $("#pvPlay").textContent = "▶"; return; }
+    if (st.t >= total() - 0.05) st.t = 0;
+    $("#pvPlay").hidden = true;
+    play();
+  };
+  $("#pvCv").addEventListener("click", pvToggle);
+  $("#pvPlay").addEventListener("click", pvToggle);
 
   async function waitSeeks() {
     const vids = [...st.els.values()].filter((e) => e.kind === "video" && e.el.seeking);

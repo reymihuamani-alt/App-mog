@@ -214,6 +214,7 @@
     <div class="sheet-bar st-bar">
       <button class="icon" id="stClose" data-close aria-label="Cerrar">✕</button>
       <button class="st-title" id="stRename"><b id="stName">Reel</b><small id="stFmt"></small></button>
+      <button class="btn small" id="stPreview" aria-label="Ver cómo va quedando">▶ Ver</button>
       <button class="btn small primary" id="stExport">Exportar</button>
     </div>
     <div class="st-stage" id="stStage">
@@ -246,6 +247,15 @@
     <div class="st-playhead"></div>
     <div class="st-panel" id="stPanel" hidden></div>
     <div class="st-tools" id="stTools"></div>
+  </div>
+
+  <!-- VISTA PREVIA A PANTALLA COMPLETA -->
+  <div class="sheet pv" id="pv" hidden>
+    <canvas id="pvCv"></canvas>
+    <button class="icon pv-x" id="pvClose" data-close aria-label="Cerrar vista previa">✕</button>
+    <span class="pv-label">Vista previa · así se verá tu reel</span>
+    <button class="pv-play" id="pvPlay" hidden>▶</button>
+    <div class="pv-bar"><i id="pvProg"></i></div>
   </div>
 
   <!-- ENCUADRE (recortar el marco) -->

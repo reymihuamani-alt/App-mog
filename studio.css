@@ -262,3 +262,7 @@
 .tap-btn:disabled { opacity: .45; }
 .tap-btn.hit { animation: tapHit .18s ease; }
 @keyframes tapHit { 0% { transform: scale(.96); background: #fff; color: #000; } 100% { transform: scale(1); } }
+
+/* Transición de música entre pistas */
+.st-trans.st-atr { top: 1px; width: 22px; height: 22px; font-size: 12px; z-index: 5; }
+.st-trans.st-atr.has { background: #ffd60a; color: #000; }

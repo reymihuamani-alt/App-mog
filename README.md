@@ -35,6 +35,9 @@ Pestaña **Reels**: editor tipo CapCut para crear videos para TikTok, Instagram 
   La regla de tiempo de arriba sirve para desplazarse por el video.
 - **Encuadre:** recorta el marco de un video o foto como una imagen (libre, original, pantalla del reel, 9:16, 1:1, 4:5,
   3:4, 16:9), gira 90° y espejo.
+- **⇄ Transiciones de música:** entre dos pistas seguidas aparece ⇄: corte seco, fundido cruzado, eco de salida,
+  filtro (barrido “bajo el agua”), parada de cinta y whoosh + corte, con duración, “Escuchar el cambio” y
+  “Alinear al golpe” (el cambio cae en un golpe y la nueva canción entra en el suyo).
 - **Texto como sticker con sonido:** escribe un texto (o convierte uno con “A sticker”), dale estilo, muévelo, gíralo y
   ponle un sonido que suena al aparecer: efectos de Mog (Boom, Whoosh, Ding, Pop, sin derechos de autor) o tus audios.
   Guárdalo en 💾 Mis stickers para reusarlo en cualquier reel.

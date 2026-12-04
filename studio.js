@@ -172,6 +172,7 @@
   async function ensureBufs() {
     for (const a of st.p.audios) await loadBuf(a);
     for (const o of st.p.overlays || []) if (o.sound) await loadBuf({ src: "audio", ref: o.sound.audioId });
+    for (const a of st.p.audios) if (a.trans?.sfx) await loadBuf({ src: "audio", ref: a.trans.sfx });
   }
   const bufOf = (a) => st.bufs.get(bufKey(a));
   const srcDur = (a) => bufOf(a)?.buf.duration || a.offset + a.dur;
@@ -326,6 +327,44 @@
     node.connect(output);
   }
 
+  /* --- Transiciones de música entre dos pistas seguidas --- */
+  const ATRANS = [
+    ["none", "Corte seco"], ["crossfade", "Fundido cruzado"], ["echo", "Eco de salida"],
+    ["filter", "Filtro (barrido)"], ["tapestop", "Parada de cinta"], ["whoosh", "Whoosh + corte"],
+  ];
+  // Para cada pista con transición, busca la pista que termina justo donde empieza (±0.35 s)
+  function prevTrack(b) {
+    let best = null;
+    for (const a of st.p.audios) {
+      if (a === b) continue;
+      const gap = Math.abs(a.start + a.dur - b.start);
+      if (gap < 0.35 && a.start < b.start && (!best || gap < best.gap)) best = { a, gap };
+    }
+    return best?.a || null;
+  }
+  function audioTransitions() {
+    const m = new Map();
+    for (const b of st.p.audios) {
+      const tr = b.trans;
+      if (!tr || tr.type === "none") continue;
+      const A = prevTrack(b);
+      if (A) m.set(b.id, { A, type: tr.type, d: clamp(tr.dur || 1, 0.2, 6), sfxBuf: tr.sfx ? st.bufs.get("audio:" + tr.sfx)?.buf : null });
+    }
+    return m;
+  }
+  // Curva suave en un parámetro de audio entre t0 y t1 (si ya empezó, continúa desde donde va)
+  function curve(param, t0, t1, fn, now) {
+    if (t1 <= now) { param.setValueAtTime(fn(1), now); return; }
+    const u0 = t0 < now ? (now - t0) / (t1 - t0) : 0;
+    const start = Math.max(t0, now);
+    const n = 32, arr = new Float32Array(n);
+    for (let i = 0; i < n; i++) arr[i] = fn(u0 + ((1 - u0) * i) / (n - 1));
+    try {
+      if (t0 > now) param.setValueAtTime(fn(0), now);
+      param.setValueCurveAtTime(arr, start, Math.max(0.01, t1 - start));
+    } catch (e) { console.warn("curva de transición", e); } // dos curvas que se pisan en pistas muy cortas
+  }
+
   function startAudios(t) {
     stopAudios();
     const T = total();
@@ -345,15 +384,24 @@
       src.stop(when + Math.min(e.buf.duration, Math.max(0.05, T - o.start)));
       st.voices.push(src);
     }
+    const trs = audioTransitions();
+    const outOf = new Map([...trs.values()].map((x) => [x.A.id, x]));
     for (const a of st.p.audios) {
       const e = bufOf(a);
       if (!e) continue;
-      const end = Math.min(a.start + a.dur, T);
-      if (end <= t) continue;
-      const from = Math.max(t, a.start);
-      const when = now + (from - t);
-      const into = from - a.start;
       const SD = e.buf.duration;
+      const inc = trs.get(a.id); // transición al ENTRAR esta pista
+      const out = outOf.get(a.id); // transición al SALIR esta pista
+      const E = a.start + a.dur;
+      // ventana real de sonido (con fundido cruzado la pista suena un poco antes / después de su bloque)
+      let S0 = a.start, E0 = E;
+      if (!a.loop && inc?.type === "crossfade") S0 = a.start - Math.min(inc.d / 2, a.offset);
+      if (!a.loop && out?.type === "crossfade") E0 = E + Math.min(out.d / 2, Math.max(0, SD - (a.offset + a.dur)));
+      const end = Math.min(E0, T);
+      if (end <= t) continue;
+      const from = Math.max(t, S0);
+      const when = now + (from - t);
+      const into = from - a.start; // puede ser negativo en la entrada del fundido cruzado
       const src = st.actx.createBufferSource();
       src.buffer = e.buf;
       let offset = a.offset + into;
@@ -361,21 +409,74 @@
         src.loop = true;
         src.loopStart = a.offset;
         src.loopEnd = SD;
-        offset = a.offset + (into % Math.max(0.05, SD - a.offset));
+        offset = a.offset + (Math.max(0, into) % Math.max(0.05, SD - a.offset));
       } else if (offset >= SD) continue;
       const g = st.actx.createGain();
       const fi = Math.min(a.fadeIn, a.dur / 2), fo = Math.min(a.fadeOut, a.dur / 2);
-      const volAt = (x) => Math.max(0, a.volume * Math.min(1, fi ? x / fi : 1, fo ? (a.dur - x) / fo : 1));
-      g.gain.setValueAtTime(volAt(into), when);
-      if (fi && into < fi) g.gain.linearRampToValueAtTime(volAt(fi), when + (fi - into));
-      if (fo) {
-        const s = Math.max(into, a.dur - fo, fi);
+      const volAt = (x) => Math.max(0, a.volume * Math.min(1, fi ? Math.max(0, x) / fi : 1, fo ? Math.max(0, a.dur - x) / fo : 1));
+      const in0 = clamp(into, 0, a.dur);
+      g.gain.setValueAtTime(volAt(in0), when);
+      if (fi && in0 < fi) g.gain.linearRampToValueAtTime(volAt(fi), when + (fi - into));
+      if (fo && !(out?.type === "crossfade")) {
+        const s = Math.max(in0, a.dur - fo, fi);
         if (s > into) g.gain.setValueAtTime(volAt(s), when + (s - into));
         g.gain.linearRampToValueAtTime(0, when + (a.dur - into));
       }
       src.connect(g);
-      fxChain(st.actx, a, g, st.master);
-      src.start(when, offset);
+      let node = g;
+      // envolvente de la transición (independiente del volumen de la pista)
+      const xg = st.actx.createGain();
+      const at = (tl) => now + (tl - t); // tiempo de la línea de tiempo → reloj de audio
+      if (inc?.type === "crossfade") curve(xg.gain, at(a.start - inc.d / 2), at(a.start + inc.d / 2), (u) => Math.sin((u * Math.PI) / 2), now);
+      else if (inc && inc.type !== "none") curve(xg.gain, at(a.start), at(a.start + 0.03), (u) => u, now); // entrada limpia
+      if (out?.type === "crossfade") curve(xg.gain, at(E - out.d / 2), at(E + out.d / 2), (u) => Math.cos((u * Math.PI) / 2), now);
+      if (out?.type === "filter") {
+        // barrido de filtro: la canción se va apagando como "bajo el agua" justo antes del cambio
+        const lp = st.actx.createBiquadFilter();
+        lp.type = "lowpass";
+        lp.Q.value = 6;
+        curve(lp.frequency, at(E - out.d), at(E), (u) => 18000 * Math.pow(220 / 18000, u), now);
+        node.connect(lp);
+        node = lp;
+      }
+      if (out?.type === "tapestop") {
+        // parada de cinta: la velocidad cae hasta detenerse en el cambio
+        curve(src.playbackRate, at(E - out.d), at(E), (u) => Math.max(0.05, 1 - u * u * 0.95), now);
+      }
+      if (out?.type === "whoosh") curve(xg.gain, at(E - out.d * 0.6), at(E), (u) => 1 - u, now);
+      node.connect(xg);
+      if (out?.type === "echo") {
+        // eco de salida: lo seco se corta en el cambio y queda solo la cola del eco
+        const dry = st.actx.createGain();
+        const send = st.actx.createGain();
+        send.gain.value = 0;
+        curve(send.gain, at(E - Math.min(0.6, out.d / 2)), at(E), (u) => u, now);
+        curve(dry.gain, at(E - 0.04), at(E), (u) => 1 - u, now);
+        const d = st.actx.createDelay(1);
+        d.delayTime.value = 0.32;
+        const fb = st.actx.createGain();
+        fb.gain.value = clamp(0.35 + out.d * 0.1, 0.35, 0.7);
+        const wet = st.actx.createGain();
+        wet.gain.value = 0.8;
+        xg.connect(dry);
+        xg.connect(send);
+        send.connect(d); d.connect(fb); fb.connect(d); d.connect(wet);
+        fxChain(st.actx, a, dry, st.master);
+        wet.connect(st.master);
+      } else fxChain(st.actx, a, xg, st.master);
+      if (out?.type === "whoosh" && out.sfxBuf && E > t) {
+        // barrido de aire que termina justo en el cambio
+        const w = st.actx.createBufferSource();
+        w.buffer = out.sfxBuf;
+        const wg = st.actx.createGain();
+        wg.gain.value = 0.9 * (a.volume || 1);
+        w.connect(wg).connect(st.master);
+        const ws = E - out.sfxBuf.duration * 0.9;
+        if (ws >= t) w.start(at(ws));
+        else w.start(now, t - ws);
+        st.voices.push(w);
+      }
+      src.start(when, Math.max(0, offset));
       src.stop(when + (end - from));
       st.voices.push(src);
     }
@@ -1938,6 +2039,17 @@
       }
       mus.append(b);
     }
+    // botón ⇄ entre dos pistas seguidas (transición de música)
+    for (const b of st.p.audios) {
+      if (!prevTrack(b)) continue;
+      const has = b.trans && b.trans.type !== "none";
+      const tb = el("button", "st-trans st-atr" + (has ? " has" : ""), has ? "⇄" : "+");
+      tb.title = "Transición de música";
+      tb.style.left = X(b.start) + "px";
+      tb.style.top = lanes.map.get(b.id) * 28 + 1 + "px";
+      tb.addEventListener("click", (ev) => { ev.stopPropagation(); select({ type: "audio", id: b.id }, "atrans"); });
+      mus.append(tb);
+    }
     if (!st.p.audios.length && T) {
       const h = el("div", "st-hint-row", "♫ Toca “Audio” para agregar música o grabar tu voz");
       h.style.left = pad + "px";
@@ -2116,7 +2228,7 @@
     }
     if (s?.type === "audio") {
       return [
-        ["back", "‹", "Atrás"], ["avol", "🔊", "Volumen"], ["afade", "◢", "Fundidos"], ["afx", "✺", "Efectos"],
+        ["back", "‹", "Atrás"], ["atrans", "⇄", "Transición"], ["avol", "🔊", "Volumen"], ["afade", "◢", "Fundidos"], ["afx", "✺", "Efectos"],
         ["aeq", "🎚", "Ecualizador"], ["abeat", "🥁", "Ritmo"], ["asplit", "✂", "Dividir"], ["adup", "⧉", "Duplicar"],
         ["adel", "🗑", "Borrar", "danger"],
       ];
@@ -2910,6 +3022,57 @@
         const status = el("p", "hint", "Se reproduce el reel sin sonido mientras grabas, para que hables al ritmo de las imágenes. Usa audífonos si puedes.");
         const go = btn(st.rec ? "■ Detener grabación" : "● Grabar desde " + fmt(st.t), () => (st.rec ? stopRecording() : startRecording(status)), "btn wide primary rec-btn");
         return showPanel("Voz en off", go, status);
+      }
+      case "atrans": {
+        const A = prevTrack(a);
+        const nm = (x) => x.name || bufOf(x)?.name || "pista";
+        if (!A) {
+          const prev = st.p.audios.filter((x) => x !== a && x.start < a.start).sort((x, y) => y.start + y.dur - (x.start + x.dur))[0];
+          return showPanel("⇄ Transición de música",
+            el("p", "hint", "Para hacer una transición, esta pista tiene que empezar justo donde termina otra."),
+            prev ? btn(`Pegar al final de “${nm(prev)}”`, () => mutate(() => { a.start = +(prev.start + prev.dur).toFixed(3); }).then(renderPanel), "btn wide primary")
+              : el("p", "hint", "Agrega otra pista antes de esta (♫ Audio) y luego vuelve aquí."));
+        }
+        const tr = a.trans || { type: "none", dur: 1 };
+        const E = a.start;
+        const listen = () => { st.t = Math.max(0, E - (tr.dur || 1) - 1.8); play(); };
+        const alignBeat = async () => {
+          // el cambio cae en un golpe de la primera canción y la segunda entra en su propio golpe
+          const ea = bufOf(A), eb = bufOf(a);
+          if (!ea) return toast("No pude leer la primera pista");
+          const ba = detectBeats(ea).times.map((x) => A.start + x - A.offset).filter((x) => x > A.start + 0.3);
+          const cut = ba.reduce((best, x) => (Math.abs(x - E) < Math.abs(best - E) ? x : best), ba[0] ?? E);
+          if (Math.abs(cut - E) > 2) return toast("No hay un golpe cerca del cambio");
+          let off = a.offset;
+          if (eb && !a.loop) { const bb = detectBeats(eb).times.find((x) => x >= a.offset - 0.001); if (bb != null && bb - a.offset < 1.5) off = bb; }
+          await mutate(() => {
+            A.dur = Math.max(0.3, cut - A.start);
+            a.dur = Math.max(0.3, a.dur - (off - a.offset));
+            a.offset = off;
+            a.start = +cut.toFixed(3);
+          });
+          toast("Cambio alineado al golpe 🥁");
+          listen();
+        };
+        const desc = {
+          none: "Cambio directo de una canción a otra.",
+          crossfade: "Una canción baja mientras la otra sube. Suave y natural.",
+          echo: "La primera se corta y queda resonando con eco mientras entra la nueva.",
+          filter: "La primera se va apagando como bajo el agua y la nueva entra con todo: ideal antes de un “drop”.",
+          tapestop: "La primera se frena como un disco que se detiene y entra la nueva de golpe.",
+          whoosh: "Un barrido de aire sube y la nueva canción entra de golpe.",
+        }[tr.type];
+        return showPanel(`⇄ ${nm(A)} → ${nm(a)}`,
+          chips(ATRANS, tr.type, async (v) => {
+            let sfx = tr.sfx;
+            if (v === "whoosh" && !sfx) sfx = await sfxAudioId("whoosh");
+            await mutate(() => { a.trans = { dur: tr.dur || 1, ...(a.trans || {}), type: v, ...(sfx ? { sfx } : {}) }; }, { rebuild: true });
+            renderPanel();
+            if (v !== "none") listen();
+          }, true),
+          el("p", "hint", desc),
+          tr.type !== "none" ? slider("Duración", 0.2, 4, 0.1, tr.dur || 1, secs, (v) => mutate(() => { a.trans = { ...a.trans, dur: v }; }, { key: "atd" + a.id })) : "",
+          row(btn("▶ Escuchar el cambio", listen), btn("🥁 Alinear al golpe", alignBeat)));
       }
       case "avol":
         return showPanel("🔊 Volumen de la pista: " + (bufOf(a)?.name || "audio"),

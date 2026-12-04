@@ -58,7 +58,13 @@ Pestaña **Reels**: editor tipo CapCut para crear videos para TikTok, Instagram 
   1, 3 o una frase por subtítulo; también puede transcribir la letra de la música.
 - Ganchos y llamados a la acción listos, zona segura de cada app, deshacer / rehacer y guardado automático.
 - Reel automático: elige fotos y una canción y Mog arma el reel con transiciones al ritmo de la duración.
-- Exportar en 720p o 1080p (MP4 cuando el teléfono lo permite), guardar portada, descripción con hashtags (con IA si hay clave) y checklist para poder monetizar.
+- **Exportación cuadro por cuadro** (WebCodecs, como los editores profesionales): cada cuadro se dibuja y se codifica en
+  MP4 H.264 a 30 cuadros/s (1080p a 12 Mbps o 720p a 6 Mbps) con el audio completo mezclado fuera de línea (pistas,
+  transiciones, stickers, audio de los videos y velocidad sin cambiar el tono). Sale **siempre completo** aunque el
+  teléfono vaya lento o se cambie de app un momento. Si el teléfono no tiene WebCodecs o un video no se puede leer
+  (por ejemplo WebM), se usa la grabación en tiempo real de antes. Librerías libres en `vendor/`: mp4box.js (BSD) y
+  mp4-muxer (MIT).
+- Guardar portada, descripción con hashtags (con IA si hay clave) y checklist para poder monetizar.
 
 ## Funciones
 - Galería: subir varias fotos, editar, guardar, descargar y compartir.

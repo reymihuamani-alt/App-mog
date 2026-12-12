@@ -4456,6 +4456,53 @@
     }
   }
 
+  /* ---------------- Conector con Claude: crear un reel a partir de una orden ---------------- */
+
+  const has = (list, v) => list.some((x) => x[0] === v);
+  window.MogStudio = {
+    async importReel(spec) {
+      const p = newProject(FORMATS[spec.formato] ? spec.formato : "tiktok");
+      p.name = String(spec.nombre || "Reel de Claude").slice(0, 60);
+      const missing = [];
+      for (const c of spec.clips || []) {
+        let clip = null;
+        if (c.photoId) {
+          if (!(await DB.get("photos", c.photoId))) { missing.push(c.photoId); continue; }
+          clip = photoClip(c.photoId, { dur: clamp(+c.duracion || 2.5, 0.3, 30), motion: has(MOTIONS, c.movimiento) ? c.movimiento : p.clips.length % 2 ? "out" : "in" });
+        } else if (c.videoId) {
+          const m = await DB.get("media", c.videoId);
+          if (!m) { missing.push(c.videoId); continue; }
+          clip = videoClip(m);
+          const d = m.duration || 0;
+          clip.trimStart = clamp(+c.inicio || 0, 0, Math.max(0, d - 0.1));
+          clip.trimEnd = clamp(c.fin != null ? +c.fin : d, clip.trimStart + 0.1, d || clip.trimStart + 0.1);
+          if ([0.25, 0.5, 0.75, 1, 1.5, 2, 3].includes(+c.velocidad)) clip.speed = +c.velocidad;
+          if (c.silenciar) clip.muted = true;
+        } else continue;
+        if (p.clips.length && has(TRANS, c.transicion)) clip.trans = c.transicion;
+        if (has(FILTERS, c.filtro)) clip.filter = c.filtro;
+        p.clips.push(clip);
+      }
+      if (!p.clips.length) throw new Error("ninguna de las fotos o videos existe en el teléfono");
+      const T = p.clips.reduce((a, c) => a + clipDur(c), 0);
+      for (const t of spec.textos || []) {
+        if (!t?.texto) continue;
+        const s0 = clamp(+t.inicio || 0, 0, Math.max(0, T - 0.2));
+        const e0 = clamp(t.fin != null ? +t.fin : s0 + 2.5, s0 + 0.2, T);
+        p.texts.push(newText(String(t.texto).slice(0, 200), s0, e0, { style: has(TSTYLES, t.estilo) ? t.estilo : "box", ...(t.y != null ? { y: clamp(+t.y, 0.03, 0.97) } : {}) }));
+      }
+      if (spec.audioId) {
+        if (await DB.get("audios", spec.audioId)) p.audios.push(newAudioBlock("audio", spec.audioId, 0, T, { volume: clamp(spec.volumenMusica ?? 0.9, 0, 2), fadeIn: 1, fadeOut: 1.5, loop: true }));
+        else missing.push(spec.audioId);
+      }
+      p.duration = T;
+      await DB.put("projects", p);
+      await refreshProjects();
+      return { id: p.id, name: p.name, missing };
+    },
+    refreshProjects,
+  };
+
   /* ---------------- Inicio ---------------- */
 
   refreshProjects();

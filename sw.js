@@ -1,6 +1,6 @@
-const CACHE = "mog-v19";
+const CACHE = "mog-v20";
 const SHELL = [
-  "./", "index.html", "styles.css", "app.js", "studio.js", "studio.css", "subs-worker.js", "cover.js", "phrases.js", "vexport.js", "manifest.webmanifest",
+  "./", "index.html", "styles.css", "app.js", "studio.js", "studio.css", "subs-worker.js", "cover.js", "phrases.js", "vexport.js", "link.js", "manifest.webmanifest",
   "vendor/mp4box.all.min.js", "vendor/mp4-muxer.js",
   "icons/icon.svg", "icons/icon-192.png", "icons/icon-512.png", "icons/badge-96.png",
 ];

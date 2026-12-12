@@ -1,0 +1,10 @@
+{
+  "name": "mog-conector",
+  "private": true,
+  "type": "module",
+  "description": "Conector MCP entre la app Mog y Claude (Vercel Functions + Vercel Blob privado)",
+  "engines": { "node": "22.x" },
+  "dependencies": {
+    "@vercel/blob": "2.8.2"
+  }
+}

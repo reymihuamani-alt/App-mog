@@ -99,6 +99,14 @@
         <input id="keyInput" type="password" placeholder="sk-ant-..." autocomplete="off">
         <p class="hint">Se guarda solo en este teléfono. Sin clave, Mog usa su banco de frases integrado.</p>
       </div>
+      <div class="field">
+        <label for="linkInput">Conector con Claude</label>
+        <input id="linkInput" type="password" placeholder="https://…/mcp/…" autocomplete="off">
+        <button class="btn wide" id="linkSync">⟳ Sincronizar ahora</button>
+        <p class="hint" id="linkStatus"></p>
+        <p class="hint">Con el conector, Claude puede ver tus fotos, reels, audios y alarmas, y crear o cambiar cosas en Mog
+          (se aplican cuando Mog está abierta con internet). Se sube una copia liviana de tus fotos a tu servidor privado; los videos no se suben.</p>
+      </div>
       <button class="btn wide" id="testNotif">Probar notificación</button>
       <p class="hint" id="alarmHint">
         Las alarmas suenan mientras Mog está abierta o en segundo plano. Si cierras la app por completo,
@@ -453,5 +461,6 @@
   <script src="app.js"></script>
   <script src="studio.js"></script>
   <script src="cover.js"></script>
+  <script src="link.js"></script>
 </body>
 </html>

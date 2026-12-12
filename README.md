@@ -96,3 +96,11 @@ Para probar en la computadora: `python3 -m http.server` y abre `http://localhost
 - En la versión web, las alarmas solo suenan con la app abierta. Usa el APK para alarmas con la app cerrada.
 - La versión web y el APK guardan sus datos por separado (fotos, audios y alarmas no se pasan solos).
 - En iPhone las notificaciones web solo funcionan si la app está agregada a la pantalla de inicio (iOS 16.4+).
+
+## Conector con Claude
+
+En `connector/` está un servidor MCP (Vercel) que deja a Claude ver tus fotos, reels, audios y alarmas, y crear o
+cambiar cosas en Mog: poner frases en fotos, crear reels, poner alarmas, agregar fotos o audios desde un enlace.
+En Mog: Ajustes → Conector con Claude → pega el enlace privado. En Claude: Ajustes → Conectores → Agregar conector
+personalizado → el mismo enlace. Las órdenes se aplican cuando Mog está abierta con internet.
+
